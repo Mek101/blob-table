@@ -32,6 +32,9 @@ pub enum Error {
     PayloadTooLarge,
     /// More payload bytes were supplied than the index record's length.
     PayloadOverrun { index: usize },
+    /// [`crate::sansio::BlobTapeParser::feed`] was called after it already
+    /// returned [`crate::sansio::Progress::Complete`].
+    AlreadyComplete,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -66,6 +69,9 @@ impl fmt::Display for Error {
             Error::PayloadTooLarge => f.write_str("payload larger than u32::MAX bytes"),
             Error::PayloadOverrun { index } => {
                 write!(f, "payload {index} is longer than its index record says")
+            }
+            Error::AlreadyComplete => {
+                f.write_str("parser already completed; feed cannot be called again")
             }
         }
     }

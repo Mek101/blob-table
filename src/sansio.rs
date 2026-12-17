@@ -1,5 +1,5 @@
-//! IO-free core of the format: parse the index, check payloads and encode the
-//! index using byte slices only.
+//! IO-free core of the format: parse and verify the header and index, check
+//! payloads and encode the index using byte slices only.
 //!
 //! These types never read or write anything themselves. They tell you which
 //! bytes they need and you fetch them however you like: async IO, `mmap`, HTTP
@@ -10,29 +10,44 @@
 //!
 //! # Reading
 //!
+//! Parsing is a two-phase process: feed the header first, then whatever bytes
+//! the parser still needs. Once [`Progress::Complete`] yields a [`BlobTape`],
+//! the header and index are verified and the tape can locate and check blobs.
+//!
 //! ```
-//! use blob_tape::sansio::{Index, Parse, verify_blob};
+//! use blob_tape::sansio::{BlobTapeParser, Progress};
 //! # fn main() -> Result<(), blob_tape::Error> {
 //! # let mut enc = blob_tape::sansio::IndexEncoder::new(1);
 //! # enc.push_blob(b"hello")?;
 //! # let mut file = enc.finish()?;
 //! # file.extend_from_slice(b"hello");
-//! // Fetch a first chunk of the file (one request), then more only if asked to.
-//! let mut buf = file[..file.len().min(4096)].to_vec();
-//! let index = loop {
-//!     match Index::parse(&buf)? {
-//!         Parse::Complete(index) => break index,
-//!         // `needed` comes from the file itself: check it against the file size
-//!         // before allocating.
-//!         Parse::Incomplete { needed } => buf = file[..needed as usize].to_vec(),
+//! // Fetch the header (one request), then the index (another, only if needed).
+//! let mut parser = BlobTapeParser::new();
+//! let blob_tape = match parser.feed(&file[..16])? {
+//!     Progress::Complete(blob_tape) => blob_tape,
+//!     Progress::Incomplete { needed } => {
+//!         // `needed` is how many more bytes the parser needs; compare it with
+//!         // the file size before allocating.
+//!         let index = &file[16..16 + needed as usize];
+//!         match parser.feed(index)? {
+//!             Progress::Complete(blob_tape) => blob_tape,
+//!             Progress::Incomplete { .. } => unreachable!("file is complete"),
+//!         }
 //!     }
 //! };
 //!
-//! let rec = index.record(0)?;
-//! let start = rec.offset as usize;
-//! let payload = &file[start..start + rec.length as usize]; // fetch the blob's range
-//! verify_blob(0, rec, payload)?;
+//! // Header and index are verified. Locate, fetch and check one blob.
+//! let range = blob_tape.payload_range(0)?;
+//! let payload = &file[range.start as usize..range.end as usize];
+//! blob_tape.verify_blob(0, payload)?;
 //! assert_eq!(payload, b"hello");
+//!
+//! // For chunked checks, get a verifier instead.
+//! let mut verifier = blob_tape.verifier(0)?;
+//! for chunk in payload.chunks(2) {
+//!     verifier.update(chunk)?;
+//! }
+//! verifier.finish()?;
 //! # Ok(())
 //! # }
 //! ```
@@ -60,6 +75,8 @@
 //! # }
 //! ```
 
+use std::ops::Range;
+
 use crate::error::{Error, Result};
 use crate::format::{
     HEADER_LEN, Header, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION, header_index_checksum,
@@ -70,84 +87,148 @@ fn index_end(record_count: u32) -> u64 {
     HEADER_LEN as u64 + u64::from(record_count) * INDEX_RECORD_LEN as u64
 }
 
-/// The decoded and verified header and index of a `.bt` file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Index {
-    version: u16,
-    records: Vec<RecordInfo>,
+/// Incremental, IO-free parser for the header and index of a `.bt` file.
+///
+/// Feed it bytes from the start of the stream, in order, until
+/// [`Progress::Complete`] yields a [`BlobTape`]. The parser keeps only the
+/// header and index bytes it needs; anything fed past the end of the index is
+/// ignored.
+#[derive(Debug, Clone)]
+pub struct BlobTapeParser {
+    buffered: Vec<u8>,
+    state: ParserState,
 }
 
-/// Result of [`Index::parse`].
+#[derive(Debug, Clone)]
+enum ParserState {
+    NeedHeader,
+    NeedIndex { record_count: u32 },
+    Done,
+}
+
+impl Default for BlobTapeParser {
+    fn default() -> Self {
+        BlobTapeParser {
+            buffered: Vec::new(),
+            state: ParserState::NeedHeader,
+        }
+    }
+}
+
+impl BlobTapeParser {
+    /// Starts parsing from the first byte of a `.bt` stream.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends `data` to the bytes seen so far and makes as much progress as possible.
+    ///
+    /// `data` must be the next bytes of the file, in order from the start. After
+    /// [`Progress::Complete`] is returned, further calls fail with
+    /// [`Error::AlreadyComplete`].
+    pub fn feed(&mut self, data: &[u8]) -> Result<Progress> {
+        let mut rest = data;
+        loop {
+            match self.state {
+                ParserState::Done => return Err(Error::AlreadyComplete),
+                ParserState::NeedHeader => {
+                    let room = HEADER_LEN - self.buffered.len();
+                    let take = room.min(rest.len());
+                    self.buffered.extend_from_slice(&rest[..take]);
+                    rest = &rest[take..];
+                    if self.buffered.len() < HEADER_LEN {
+                        // Prefer "not a .bt file" over "need more" for unrelated data.
+                        let magic_len = self.buffered.len().min(MAGIC.len());
+                        if self.buffered[..magic_len] != MAGIC[..magic_len] {
+                            return Err(Error::BadMagic);
+                        }
+                        return Ok(Progress::Incomplete {
+                            needed: (HEADER_LEN - self.buffered.len()) as u64,
+                        });
+                    }
+                    let header_bytes: &[u8; HEADER_LEN] =
+                        self.buffered[..HEADER_LEN].try_into().unwrap();
+                    let header = Header::decode(header_bytes)?;
+                    self.state = ParserState::NeedIndex {
+                        record_count: header.record_count,
+                    };
+                }
+                ParserState::NeedIndex { record_count } => {
+                    let needed = index_end(record_count) as usize;
+                    let room = needed - self.buffered.len();
+                    let take = room.min(rest.len());
+                    self.buffered.extend_from_slice(&rest[..take]);
+                    if self.buffered.len() < needed {
+                        return Ok(Progress::Incomplete {
+                            needed: (needed - self.buffered.len()) as u64,
+                        });
+                    }
+
+                    let header_bytes: &[u8; HEADER_LEN] =
+                        self.buffered[..HEADER_LEN].try_into().unwrap();
+                    let header = Header::decode(header_bytes)?;
+                    let index_bytes = &self.buffered[HEADER_LEN..needed];
+                    let actual = header_index_checksum(header_bytes, index_bytes);
+                    if actual != header.checksum {
+                        return Err(Error::HeaderChecksumMismatch {
+                            expected: header.checksum,
+                            actual,
+                        });
+                    }
+
+                    let records = index_bytes
+                        .as_chunks::<INDEX_RECORD_LEN>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .map(|(index, chunk)| {
+                            let rec = RecordInfo::decode(chunk);
+                            let valid = rec.offset >= needed as u64
+                                && rec.offset.checked_add(u64::from(rec.length)).is_some();
+                            if valid {
+                                Ok(rec)
+                            } else {
+                                Err(Error::InvalidRecord { index })
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
+                    self.state = ParserState::Done;
+                    return Ok(Progress::Complete(BlobTape {
+                        version: header.version,
+                        records,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+/// Result of [`BlobTapeParser::feed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Parse {
-    /// The header and index were complete and valid.
-    Complete(Index),
-    /// More bytes are needed: call again with at least the first `needed` bytes.
+pub enum Progress {
+    /// More bytes are needed: feed at least `needed` more bytes (additional, not
+    /// a total from the start of the file).
     ///
     /// `needed` is derived from the (not yet verified) header, so a corrupt file
     /// can ask for a huge amount: compare it with the source size before
     /// allocating.
     Incomplete { needed: u64 },
+    /// The header and index were complete and valid. The parser is done.
+    Complete(BlobTape),
 }
 
-impl Index {
-    /// Parses the header and index from `buf`, which holds bytes from the start of
-    /// the `.bt` data (any prefix of it; extra bytes after the index are ignored).
-    ///
-    /// Verifies the magic number, version, reserved field and header/index
-    /// checksum, and that every record points past the index without overflowing.
-    pub fn parse(buf: &[u8]) -> Result<Parse> {
-        if buf.len() < HEADER_LEN {
-            // Prefer "not a .bt file" over "need more" for unrelated data.
-            let magic_len = buf.len().min(MAGIC.len());
-            if buf[..magic_len] != MAGIC[..magic_len] {
-                return Err(Error::BadMagic);
-            }
-            return Ok(Parse::Incomplete {
-                needed: HEADER_LEN as u64,
-            });
-        }
-        let header_bytes: &[u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().unwrap();
-        let header = Header::decode(header_bytes)?;
-        let needed = index_end(header.record_count);
-        if (buf.len() as u64) < needed {
-            return Ok(Parse::Incomplete { needed });
-        }
-        // Fits in usize: `buf` is at least this long.
-        let needed = needed as usize;
+/// The decoded and verified header and index of a `.bt` file.
+///
+/// There is no public constructor: a [`BlobTape`] is only produced by
+/// [`BlobTapeParser::feed`] returning [`Progress::Complete`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobTape {
+    version: u16,
+    records: Vec<RecordInfo>,
+}
 
-        let index_bytes = &buf[HEADER_LEN..needed];
-        let actual = header_index_checksum(header_bytes, index_bytes);
-        if actual != header.checksum {
-            return Err(Error::HeaderChecksumMismatch {
-                expected: header.checksum,
-                actual,
-            });
-        }
-
-        let records = index_bytes
-            .as_chunks::<INDEX_RECORD_LEN>()
-            .0
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let rec = RecordInfo::decode(chunk);
-                let valid = rec.offset >= needed as u64
-                    && rec.offset.checked_add(u64::from(rec.length)).is_some();
-                if valid {
-                    Ok(rec)
-                } else {
-                    Err(Error::InvalidRecord { index })
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(Parse::Complete(Index {
-            version: header.version,
-            records,
-        }))
-    }
-
+impl BlobTape {
     /// Format version of the file.
     pub fn version(&self) -> u16 {
         self.version
@@ -179,6 +260,25 @@ impl Index {
     /// Size of the header plus index in bytes; payloads start at or after it.
     pub fn encoded_len(&self) -> u64 {
         index_end(self.records.len() as u32)
+    }
+
+    /// Byte range of blob `index`'s payload, relative to the start of the `.bt` data.
+    pub fn payload_range(&self, index: usize) -> Result<Range<u64>> {
+        let rec = self.record(index)?;
+        Ok(rec.offset..rec.offset + u64::from(rec.length))
+    }
+
+    /// Starts a chunked checksum check of blob `index`'s payload.
+    pub fn verifier(&self, index: usize) -> Result<BlobVerifier> {
+        let rec = self.record(index)?;
+        Ok(BlobVerifier::new(index, rec))
+    }
+
+    /// Checks blob `index`'s whole payload in one call.
+    pub fn verify_blob(&self, index: usize, data: &[u8]) -> Result<()> {
+        let mut verifier = self.verifier(index)?;
+        verifier.update(data)?;
+        verifier.finish()
     }
 }
 
@@ -258,6 +358,8 @@ impl BlobVerifier {
 }
 
 /// Checks a whole payload of blob `index` against its record in one call.
+///
+/// Prefer [`BlobTape::verify_blob`] when you already have a [`BlobTape`].
 pub fn verify_blob(index: usize, rec: &RecordInfo, data: &[u8]) -> Result<()> {
     let mut verifier = BlobVerifier::new(index, rec);
     verifier.update(data)?;

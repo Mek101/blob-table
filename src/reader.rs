@@ -3,7 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use crate::error::{Error, Result};
 use crate::format::{HEADER_LEN, RecordInfo};
 use crate::read_at::ReadAt;
-use crate::sansio::{BlobVerifier, Index, Parse};
+use crate::sansio::{BlobTape, BlobTapeParser, BlobVerifier, Progress};
 
 /// Default number of bytes read speculatively when opening a file.
 pub const DEFAULT_PREFETCH_SIZE: usize = 8 * 1024;
@@ -33,7 +33,7 @@ impl Default for ReaderOptions {
 pub struct Reader<R> {
     inner: R,
     base: u64,
-    index: Index,
+    tape: BlobTape,
 }
 
 impl<R: Read + Seek> Reader<R> {
@@ -49,38 +49,40 @@ impl<R: Read + Seek> Reader<R> {
         // Speculative read: header plus as much of the index as fits. Parsing after
         // each read stops as soon as the whole index is held, without an extra EOF probe.
         let mut buf = vec![0u8; opts.prefetch_size.max(HEADER_LEN)];
-        let mut filled = 0usize;
-        let index = loop {
-            let needed = match Index::parse(&buf[..filled])? {
-                Parse::Complete(index) => break index,
-                Parse::Incomplete { needed } => needed,
-            };
-            if filled < buf.len() {
-                match src.read(&mut buf[filled..]) {
-                    // The source hit EOF before the index ended.
-                    Ok(0) => return Err(Error::Truncated),
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e.into()),
+        let mut filled = 0usize; // bytes read into `buf`
+        let mut fed = 0usize; // bytes already handed to the parser
+        let mut parser = BlobTapeParser::new();
+        let tape = loop {
+            match parser.feed(&buf[fed..filled])? {
+                Progress::Complete(tape) => break tape,
+                Progress::Incomplete { needed } => {
+                    fed = filled;
+                    // Make sure the source can actually hold the bytes the parser
+                    // needs before allocating (guards against corrupt huge record counts).
+                    let needed = usize::try_from(needed).map_err(|_| Error::Truncated)?;
+                    let required = filled.checked_add(needed).ok_or(Error::Truncated)?;
+                    if required > buf.len() {
+                        let here = src.stream_position()?;
+                        let end = src.seek(SeekFrom::End(0))?;
+                        if end.saturating_sub(base) < required as u64 {
+                            return Err(Error::Truncated);
+                        }
+                        src.seek(SeekFrom::Start(here))?;
+                        buf.resize(required, 0);
+                    }
+                    match src.read(&mut buf[filled..]) {
+                        // The source hit EOF before the index ended.
+                        Ok(0) => return Err(Error::Truncated),
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e.into()),
+                    }
                 }
-                continue;
             }
-            // Index larger than the prefetch: make sure the source can actually hold it
-            // before allocating (guards against corrupt huge record counts).
-            let here = src.stream_position()?;
-            let end = src.seek(SeekFrom::End(0))?;
-            if end.saturating_sub(base) < needed {
-                return Err(Error::Truncated);
-            }
-            src.seek(SeekFrom::Start(here))?;
-            let needed = usize::try_from(needed).map_err(|_| Error::Truncated)?;
-            buf.resize(needed, 0);
-            src.read_exact(&mut buf[filled..])?;
-            filled = needed;
         };
 
         // Offsets are relative to `base`; make sure the absolute ones don't overflow.
-        for (i, rec) in index.records().iter().enumerate() {
+        for (i, rec) in tape.records().iter().enumerate() {
             if base
                 .checked_add(rec.offset + u64::from(rec.length))
                 .is_none()
@@ -92,7 +94,7 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Reader {
             inner: src,
             base,
-            index,
+            tape,
         })
     }
 
@@ -115,7 +117,7 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Opens a stream over blob `index`, verifying its checksum only if `verify` is true.
     pub fn open_blob_with(&mut self, index: usize, verify: bool) -> Result<BlobReader<'_, R>> {
-        let (offset, state) = locate(&self.index, self.base, index, verify)?;
+        let (offset, state) = locate(&self.tape, self.base, index, verify)?;
         self.inner.seek(SeekFrom::Start(offset))?;
         Ok(BlobReader {
             inner: &mut self.inner,
@@ -132,27 +134,27 @@ impl<R: Read + Seek> Reader<R> {
 impl<R> Reader<R> {
     /// Format version of the file.
     pub fn version(&self) -> u16 {
-        self.index.version()
+        self.tape.version()
     }
 
     /// All blob records in file order.
     pub fn records(&self) -> &[RecordInfo] {
-        self.index.records()
+        self.tape.records()
     }
 
     /// Number of blobs in the file.
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.tape.len()
     }
 
     /// Whether the file contains no blobs.
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.tape.is_empty()
     }
 
-    /// The parsed header and index.
-    pub fn index(&self) -> &Index {
-        &self.index
+    /// The parsed and verified header and index.
+    pub fn tape(&self) -> &BlobTape {
+        &self.tape
     }
 
     /// Returns a reference to the underlying source.
@@ -186,7 +188,7 @@ impl<R: ReadAt> Reader<R> {
     /// Opens a positional stream over blob `index`, verifying its checksum only if
     /// `verify` is true.
     pub fn open_blob_at_with(&self, index: usize, verify: bool) -> Result<BlobReaderAt<'_, R>> {
-        let (pos, state) = locate(&self.index, self.base, index, verify)?;
+        let (pos, state) = locate(&self.tape, self.base, index, verify)?;
         Ok(BlobReaderAt {
             inner: &self.inner,
             pos,
@@ -201,8 +203,8 @@ impl<R: ReadAt> Reader<R> {
 }
 
 /// Looks up a record, returning its absolute offset and a fresh stream state.
-fn locate(idx: &Index, base: u64, index: usize, verify: bool) -> Result<(u64, BlobState)> {
-    let rec = idx.record(index)?;
+fn locate(tape: &BlobTape, base: u64, index: usize, verify: bool) -> Result<(u64, BlobState)> {
+    let rec = tape.record(index)?;
     Ok((base + rec.offset, BlobState::new(index, rec, verify)))
 }
 

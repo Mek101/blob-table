@@ -7,7 +7,7 @@
 //! `docs/format.txt` for the layout.
 //!
 //! Opening a file reads the header and (for indexes that fit the prefetch size,
-//! 64 KiB by default) the whole index in a single I/O call.
+//! 8 KiB by default) the whole index in a single I/O call.
 //!
 //! ```
 //! use std::io::{Cursor, Read};
@@ -64,10 +64,12 @@
 //!
 //! [`Reader`] and [`Writer`] use `std::io`. The format logic underneath them is
 //! available on its own in the [`sansio`] module, which works on byte slices
-//! only: parse the index from whatever bytes you fetched ([`sansio::Index::parse`]
-//! says how many more it needs), check payloads with [`sansio::BlobVerifier`], and
-//! build the index with [`sansio::IndexEncoder`]. Use it with async IO, `mmap`,
-//! HTTP range requests or any other transport.
+//! only: feed chunks to a [`sansio::BlobTapeParser`] until it yields a
+//! [`sansio::BlobTape`] (header and index verified), then locate and check
+//! payloads with [`sansio::BlobTape::payload_range`] and
+//! [`sansio::BlobTape::verify_blob`], and build files with
+//! [`sansio::IndexEncoder`]. Use it with async IO, `mmap`, HTTP range requests
+//! or any other transport.
 
 mod error;
 mod format;
@@ -80,4 +82,5 @@ pub use error::{Error, Result};
 pub use format::{HEADER_LEN, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION};
 pub use read_at::ReadAt;
 pub use reader::{BlobReader, BlobReaderAt, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions};
+pub use sansio::{BlobTape, BlobTapeParser, BlobVerifier, Checksum, IndexEncoder, Progress, verify_blob};
 pub use writer::Writer;

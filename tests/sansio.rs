@@ -1,6 +1,8 @@
 use std::io::Cursor;
 
-use blob_tape::sansio::{BlobVerifier, Checksum, Index, IndexEncoder, Parse, verify_blob};
+use blob_tape::sansio::{
+    BlobTape, BlobTapeParser, BlobVerifier, Checksum, IndexEncoder, Progress, verify_blob,
+};
 use blob_tape::{Error, HEADER_LEN, INDEX_RECORD_LEN, Reader, Writer};
 
 fn blobs() -> Vec<Vec<u8>> {
@@ -38,64 +40,81 @@ fn build_sequential(blobs: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-fn complete(buf: &[u8]) -> Index {
-    match Index::parse(buf).unwrap() {
-        Parse::Complete(index) => index,
-        other => panic!("expected a complete index, got {other:?}"),
+fn feed_prefix(file: &[u8], len: usize) -> Progress {
+    BlobTapeParser::new().feed(&file[..len]).unwrap()
+}
+
+fn complete(buf: &[u8]) -> BlobTape {
+    match BlobTapeParser::new().feed(buf).unwrap() {
+        Progress::Complete(tape) => tape,
+        other => panic!("expected a complete tape, got {other:?}"),
     }
 }
 
 #[test]
-fn parse_asks_for_exactly_what_it_needs() {
+fn parser_feeds_incrementally() {
     let blobs = blobs();
     let file = build_with_writer(&blobs);
     let index_end = (HEADER_LEN + blobs.len() * INDEX_RECORD_LEN) as u64;
 
     for len in [0, 3, 15] {
         assert_eq!(
-            Index::parse(&file[..len]).unwrap(),
-            Parse::Incomplete { needed: 16 },
+            feed_prefix(&file, len),
+            Progress::Incomplete {
+                needed: 16 - len as u64
+            },
             "prefix of {len} bytes"
         );
     }
     for len in [16, 17, index_end as usize - 1] {
         assert_eq!(
-            Index::parse(&file[..len]).unwrap(),
-            Parse::Incomplete { needed: index_end },
+            feed_prefix(&file, len),
+            Progress::Incomplete {
+                needed: index_end - len as u64
+            },
             "prefix of {len} bytes"
         );
     }
-    let index = complete(&file[..index_end as usize]);
-    assert_eq!(index, complete(&file)); // trailing bytes are ignored
-    assert_eq!(index.encoded_len(), index_end);
-    assert_eq!(index.version(), 1);
+    let tape = complete(&file[..index_end as usize]);
+    assert_eq!(tape, complete(&file)); // trailing payload bytes are ignored
+    assert_eq!(tape.encoded_len(), index_end);
+    assert_eq!(tape.version(), 1);
 
     let reader = Reader::open(Cursor::new(file)).unwrap();
-    assert_eq!(index.records(), reader.records());
-    assert_eq!(reader.index(), &index);
+    assert_eq!(tape.records(), reader.records());
+    assert_eq!(reader.tape(), &tape);
 }
 
 #[test]
-fn parse_rejects_bad_data() {
-    assert!(matches!(Index::parse(b"Bix"), Err(Error::BadMagic)));
-    assert!(matches!(Index::parse(b"hello"), Err(Error::BadMagic)));
+fn feed_rejects_bad_data() {
+    assert!(matches!(
+        BlobTapeParser::new().feed(b"Bix"),
+        Err(Error::BadMagic)
+    ));
+    assert!(matches!(
+        BlobTapeParser::new().feed(b"hello"),
+        Err(Error::BadMagic)
+    ));
 
     let file = build_with_writer(&blobs());
     let mut bad = file.clone();
     bad[4] = 2;
     assert!(matches!(
-        Index::parse(&bad),
+        BlobTapeParser::new().feed(&bad),
         Err(Error::UnsupportedVersion(2))
     ));
     let mut bad = file.clone();
     bad[6] = 1;
-    assert!(matches!(Index::parse(&bad), Err(Error::BadReserved)));
+    assert!(matches!(
+        BlobTapeParser::new().feed(&bad),
+        Err(Error::BadReserved)
+    ));
     for pos in [12, HEADER_LEN + 3, HEADER_LEN + 2 * INDEX_RECORD_LEN + 9] {
         let mut bad = file.clone();
         bad[pos] ^= 0x01;
         assert!(
             matches!(
-                Index::parse(&bad),
+                BlobTapeParser::new().feed(&bad),
                 Err(Error::HeaderChecksumMismatch { .. })
             ),
             "corruption at {pos} not detected"
@@ -104,13 +123,13 @@ fn parse_rejects_bad_data() {
 }
 
 #[test]
-fn index_record_lookup() {
-    let index = complete(&build_with_writer(&blobs()));
-    assert_eq!(index.len(), 4);
-    assert!(!index.is_empty());
-    assert_eq!(index.record(3).unwrap().length, 4);
+fn tape_record_lookup() {
+    let tape = complete(&build_with_writer(&blobs()));
+    assert_eq!(tape.len(), 4);
+    assert!(!tape.is_empty());
+    assert_eq!(tape.record(3).unwrap().length, 4);
     assert!(matches!(
-        index.record(4),
+        tape.record(4),
         Err(Error::NoSuchRecord { index: 4, count: 4 })
     ));
 }
@@ -119,14 +138,19 @@ fn index_record_lookup() {
 fn verifier_in_chunks() {
     let blobs = blobs();
     let file = build_with_writer(&blobs);
-    let index = complete(&file);
-    for (i, rec) in index.records().iter().enumerate() {
+    let tape = complete(&file);
+    for (i, rec) in tape.records().iter().enumerate() {
         let start = rec.offset as usize;
         let payload = &file[start..start + rec.length as usize];
         assert_eq!(payload, &blobs[i][..]);
         verify_blob(i, rec, payload).unwrap();
+        tape.verify_blob(i, payload).unwrap();
+        assert_eq!(
+            tape.payload_range(i).unwrap(),
+            rec.offset..rec.offset + rec.length as u64
+        );
 
-        let mut v = BlobVerifier::new(i, rec);
+        let mut v = tape.verifier(i).unwrap();
         for chunk in payload.chunks(777) {
             v.update(chunk).unwrap();
         }
@@ -138,8 +162,8 @@ fn verifier_in_chunks() {
 #[test]
 fn verifier_errors() {
     let file = build_with_writer(&[b"abcdef".to_vec()]);
-    let index = complete(&file);
-    let rec = index.record(0).unwrap();
+    let tape = complete(&file);
+    let rec = tape.record(0).unwrap();
 
     // Short payload.
     let mut v = BlobVerifier::new(0, rec);
@@ -160,6 +184,33 @@ fn verifier_errors() {
         verify_blob(0, rec, b"abcdeX"),
         Err(Error::PayloadChecksumMismatch { index: 0, .. })
     ));
+    assert!(matches!(
+        tape.verify_blob(0, b"abcdeX"),
+        Err(Error::PayloadChecksumMismatch { index: 0, .. })
+    ));
+    assert!(matches!(tape.verify_blob(0, b"abc"), Err(Error::Truncated)));
+
+    // Out of range.
+    assert!(matches!(
+        tape.payload_range(1),
+        Err(Error::NoSuchRecord { index: 1, count: 1 })
+    ));
+    assert!(matches!(
+        tape.verifier(1),
+        Err(Error::NoSuchRecord { index: 1, count: 1 })
+    ));
+    assert!(matches!(
+        tape.verify_blob(1, b"x"),
+        Err(Error::NoSuchRecord { index: 1, count: 1 })
+    ));
+}
+
+#[test]
+fn feed_after_complete_errors() {
+    let file = build_with_writer(&[b"abc".to_vec()]);
+    let mut parser = BlobTapeParser::new();
+    assert!(matches!(parser.feed(&file).unwrap(), Progress::Complete(_)));
+    assert!(matches!(parser.feed(b""), Err(Error::AlreadyComplete)));
 }
 
 #[test]
