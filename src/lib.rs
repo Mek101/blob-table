@@ -64,12 +64,12 @@
 //!
 //! [`Reader`] and [`Writer`] use `std::io`. The format logic underneath them is
 //! available on its own in the [`sansio`] module, which works on byte slices
-//! only: feed chunks to a [`sansio::BlobTapeParser`] until it yields a
-//! [`sansio::BlobTape`] (header and index verified), then locate and check
-//! payloads with [`sansio::BlobTape::payload_range`] and
-//! [`sansio::BlobTape::verify_blob`], and build files with
-//! [`sansio::IndexEncoder`]. Use it with async IO, `mmap`, HTTP range requests
-//! or any other transport.
+//! only: feed a [`sansio::BlobTapeParser`] the byte windows it asks for
+//! ([`sansio::Progress::Need`]) until it yields a [`sansio::BlobTape`] (header
+//! and index verified), then locate and check payloads with
+//! [`sansio::BlobTape::payload_range`] and [`sansio::BlobTape::verify_blob`],
+//! and build files with [`sansio::IndexEncoder`]. Use it with async IO, `mmap`,
+//! HTTP range requests or any other transport.
 
 mod error;
 mod format;
@@ -82,5 +82,7 @@ pub use error::{Error, Result};
 pub use format::{HEADER_LEN, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION};
 pub use read_at::ReadAt;
 pub use reader::{BlobReader, BlobReaderAt, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions};
-pub use sansio::{BlobTape, BlobTapeParser, BlobVerifier, Checksum, IndexEncoder, Progress, verify_blob};
+pub use sansio::{
+    BlobTape, BlobTapeParser, BlobVerifier, Checksum, IndexEncoder, Progress, verify_blob,
+};
 pub use writer::Writer;

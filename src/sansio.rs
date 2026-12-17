@@ -10,9 +10,10 @@
 //!
 //! # Reading
 //!
-//! Parsing is a two-phase process: feed the header first, then whatever bytes
-//! the parser still needs. Once [`Progress::Complete`] yields a [`BlobTape`],
-//! the header and index are verified and the tape can locate and check blobs.
+//! Parsing is a two-phase process: feed the header first, then the byte
+//! windows the parser asks for. Once [`Progress::Complete`] yields a
+//! [`BlobTape`], the header and index are verified and the tape can locate and
+//! check blobs.
 //!
 //! ```
 //! use blob_tape::sansio::{BlobTapeParser, Progress};
@@ -21,18 +22,14 @@
 //! # enc.push_blob(b"hello")?;
 //! # let mut file = enc.finish()?;
 //! # file.extend_from_slice(b"hello");
-//! // Fetch the header (one request), then the index (another, only if needed).
+//! // Feed each window the parser asks for, starting with the header.
 //! let mut parser = BlobTapeParser::new();
-//! let blob_tape = match parser.feed(&file[..16])? {
-//!     Progress::Complete(blob_tape) => blob_tape,
-//!     Progress::Incomplete { needed } => {
-//!         // `needed` is how many more bytes the parser needs; compare it with
-//!         // the file size before allocating.
-//!         let index = &file[16..16 + needed as usize];
-//!         match parser.feed(index)? {
-//!             Progress::Complete(blob_tape) => blob_tape,
-//!             Progress::Incomplete { .. } => unreachable!("file is complete"),
-//!         }
+//! let mut window = 0..16u64;
+//! let blob_tape = loop {
+//!     let bytes = &file[window.start as usize..window.end as usize];
+//!     match parser.feed(bytes)? {
+//!         Progress::Complete(blob_tape) => break blob_tape,
+//!         Progress::Need { range } => window = range,
 //!     }
 //! };
 //!
@@ -75,11 +72,13 @@
 //! # }
 //! ```
 
+use std::mem;
 use std::ops::Range;
 
 use crate::error::{Error, Result};
 use crate::format::{
-    HEADER_LEN, Header, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION, header_index_checksum,
+    HEADER_CHECKED_LEN, HEADER_LEN, Header, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION,
+    header_index_checksum,
 };
 
 /// Byte offset (relative to the file start) where the index ends.
@@ -89,28 +88,32 @@ fn index_end(record_count: u32) -> u64 {
 
 /// Incremental, IO-free parser for the header and index of a `.bt` file.
 ///
-/// Feed it bytes from the start of the stream, in order, until
-/// [`Progress::Complete`] yields a [`BlobTape`]. The parser keeps only the
-/// header and index bytes it needs; anything fed past the end of the index is
-/// ignored.
+/// The parser holds no bytes itself. Feed it the byte window returned by
+/// [`Progress::Need`] (starting with the header, `0..HEADER_LEN`) until
+/// [`Progress::Complete`] yields a [`BlobTape`]. Bytes fed past the requested
+/// window are ignored.
 #[derive(Debug, Clone)]
 pub struct BlobTapeParser {
-    buffered: Vec<u8>,
     state: ParserState,
 }
 
 #[derive(Debug, Clone)]
 enum ParserState {
-    NeedHeader,
-    NeedIndex { record_count: u32 },
+    Header,
+    Index {
+        header: Header,
+        start: u64,
+        end: u64,
+        crc: u32,
+        records: Vec<RecordInfo>,
+    },
     Done,
 }
 
 impl Default for BlobTapeParser {
     fn default() -> Self {
         BlobTapeParser {
-            buffered: Vec::new(),
-            state: ParserState::NeedHeader,
+            state: ParserState::Header,
         }
     }
 }
@@ -121,83 +124,112 @@ impl BlobTapeParser {
         Self::default()
     }
 
-    /// Appends `data` to the bytes seen so far and makes as much progress as possible.
+    /// Parses `data`, which must start at the beginning of the window returned
+    /// by the previous [`Progress::Need`] (for the first call, the header
+    /// window `0..HEADER_LEN`).
     ///
-    /// `data` must be the next bytes of the file, in order from the start. After
-    /// [`Progress::Complete`] is returned, further calls fail with
+    /// After [`Progress::Complete`] is returned, further calls fail with
     /// [`Error::AlreadyComplete`].
     pub fn feed(&mut self, data: &[u8]) -> Result<Progress> {
         let mut rest = data;
         loop {
-            match self.state {
+            match mem::replace(&mut self.state, ParserState::Done) {
                 ParserState::Done => return Err(Error::AlreadyComplete),
-                ParserState::NeedHeader => {
-                    let room = HEADER_LEN - self.buffered.len();
-                    let take = room.min(rest.len());
-                    self.buffered.extend_from_slice(&rest[..take]);
-                    rest = &rest[take..];
-                    if self.buffered.len() < HEADER_LEN {
+                ParserState::Header => {
+                    if rest.len() < HEADER_LEN {
                         // Prefer "not a .bt file" over "need more" for unrelated data.
-                        let magic_len = self.buffered.len().min(MAGIC.len());
-                        if self.buffered[..magic_len] != MAGIC[..magic_len] {
+                        let magic_len = rest.len().min(MAGIC.len());
+                        if rest[..magic_len] != MAGIC[..magic_len] {
                             return Err(Error::BadMagic);
                         }
-                        return Ok(Progress::Incomplete {
-                            needed: (HEADER_LEN - self.buffered.len()) as u64,
+
+                        self.state = ParserState::Header;
+                        return Ok(Progress::Need {
+                            range: 0..HEADER_LEN as u64,
                         });
                     }
-                    let header_bytes: &[u8; HEADER_LEN] =
-                        self.buffered[..HEADER_LEN].try_into().unwrap();
+
+                    let header_bytes: &[u8; HEADER_LEN] = rest[..HEADER_LEN].try_into().unwrap();
                     let header = Header::decode(header_bytes)?;
-                    self.state = ParserState::NeedIndex {
-                        record_count: header.record_count,
+                    let crc = crc32c::crc32c(&header_bytes[..HEADER_CHECKED_LEN]);
+
+                    // Shortcut for no records
+                    if header.record_count == 0 {
+                        if crc != header.checksum {
+                            return Err(Error::HeaderChecksumMismatch {
+                                expected: header.checksum,
+                                actual: crc,
+                            });
+                        }
+
+                        return Ok(Progress::Complete(BlobTape {
+                            version: header.version,
+                            records: Vec::new(),
+                        }));
+                    }
+
+                    let end = index_end(header.record_count);
+
+                    self.state = ParserState::Index {
+                        header,
+                        start: HEADER_LEN as u64,
+                        end,
+                        crc,
+                        records: Vec::new(),
                     };
+                    rest = &rest[HEADER_LEN..];
                 }
-                ParserState::NeedIndex { record_count } => {
-                    let needed = index_end(record_count) as usize;
-                    let room = needed - self.buffered.len();
-                    let take = room.min(rest.len());
-                    self.buffered.extend_from_slice(&rest[..take]);
-                    if self.buffered.len() < needed {
-                        return Ok(Progress::Incomplete {
-                            needed: (needed - self.buffered.len()) as u64,
-                        });
+                ParserState::Index {
+                    header,
+                    start,
+                    end,
+                    crc,
+                    records,
+                } => {
+                    let remaining = end - start;
+                    let take = (rest.len() as u64).min(remaining) as usize;
+                    let whole = take / INDEX_RECORD_LEN;
+                    let mut crc = crc;
+                    let mut records = records;
+                    let mut start = start;
+
+                    // Parse as many index records as possible
+                    for chunk in rest[..whole * INDEX_RECORD_LEN].chunks(INDEX_RECORD_LEN) {
+                        crc = crc32c::crc32c_append(crc, chunk);
+                        records.push(RecordInfo::decode(chunk.try_into().unwrap()));
                     }
 
-                    let header_bytes: &[u8; HEADER_LEN] =
-                        self.buffered[..HEADER_LEN].try_into().unwrap();
-                    let header = Header::decode(header_bytes)?;
-                    let index_bytes = &self.buffered[HEADER_LEN..needed];
-                    let actual = header_index_checksum(header_bytes, index_bytes);
-                    if actual != header.checksum {
-                        return Err(Error::HeaderChecksumMismatch {
-                            expected: header.checksum,
-                            actual,
-                        });
-                    }
+                    // Update the new start position to continue/end the parsing from
+                    start += (whole * INDEX_RECORD_LEN) as u64;
+                    if start == end {
+                        if crc != header.checksum {
+                            return Err(Error::HeaderChecksumMismatch {
+                                expected: header.checksum,
+                                actual: crc,
+                            });
+                        }
 
-                    let records = index_bytes
-                        .as_chunks::<INDEX_RECORD_LEN>()
-                        .0
-                        .iter()
-                        .enumerate()
-                        .map(|(index, chunk)| {
-                            let rec = RecordInfo::decode(chunk);
-                            let valid = rec.offset >= needed as u64
-                                && rec.offset.checked_add(u64::from(rec.length)).is_some();
-                            if valid {
-                                Ok(rec)
-                            } else {
-                                Err(Error::InvalidRecord { index })
+                        for (index, rec) in records.iter().enumerate() {
+                            if rec.offset < end
+                                || rec.offset.checked_add(u64::from(rec.length)).is_none()
+                            {
+                                return Err(Error::InvalidRecord { index });
                             }
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                        }
+                        return Ok(Progress::Complete(BlobTape {
+                            version: header.version,
+                            records,
+                        }));
+                    }
 
-                    self.state = ParserState::Done;
-                    return Ok(Progress::Complete(BlobTape {
-                        version: header.version,
+                    self.state = ParserState::Index {
+                        header,
+                        start,
+                        end,
+                        crc,
                         records,
-                    }));
+                    };
+                    return Ok(Progress::Need { range: start..end });
                 }
             }
         }
@@ -207,13 +239,9 @@ impl BlobTapeParser {
 /// Result of [`BlobTapeParser::feed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
-    /// More bytes are needed: feed at least `needed` more bytes (additional, not
-    /// a total from the start of the file).
-    ///
-    /// `needed` is derived from the (not yet verified) header, so a corrupt file
-    /// can ask for a huge amount: compare it with the source size before
-    /// allocating.
-    Incomplete { needed: u64 },
+    /// The parser wants the bytes in `range` (relative to the start of the `.bt`
+    /// data). Supply that window with the next [`BlobTapeParser::feed`] call.
+    Need { range: Range<u64> },
     /// The header and index were complete and valid. The parser is done.
     Complete(BlobTape),
 }

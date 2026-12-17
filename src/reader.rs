@@ -46,38 +46,42 @@ impl<R: Read + Seek> Reader<R> {
     pub fn open_with(mut src: R, opts: ReaderOptions) -> Result<Self> {
         let base = src.stream_position()?;
 
-        // Speculative read: header plus as much of the index as fits. Parsing after
-        // each read stops as soon as the whole index is held, without an extra EOF probe.
+        // Speculative read: header plus as much of the index as fits. Parsing
+        // after each read stops as soon as the whole index is held, without an
+        // extra EOF probe.
         let mut buf = vec![0u8; opts.prefetch_size.max(HEADER_LEN)];
         let mut filled = 0usize; // bytes read into `buf`
-        let mut fed = 0usize; // bytes already handed to the parser
         let mut parser = BlobTapeParser::new();
+        let mut window = 0..HEADER_LEN as u64;
+
         let tape = loop {
-            match parser.feed(&buf[fed..filled])? {
-                Progress::Complete(tape) => break tape,
-                Progress::Incomplete { needed } => {
-                    fed = filled;
-                    // Make sure the source can actually hold the bytes the parser
-                    // needs before allocating (guards against corrupt huge record counts).
-                    let needed = usize::try_from(needed).map_err(|_| Error::Truncated)?;
-                    let required = filled.checked_add(needed).ok_or(Error::Truncated)?;
-                    if required > buf.len() {
-                        let here = src.stream_position()?;
-                        let end = src.seek(SeekFrom::End(0))?;
-                        if end.saturating_sub(base) < required as u64 {
-                            return Err(Error::Truncated);
-                        }
-                        src.seek(SeekFrom::Start(here))?;
-                        buf.resize(required, 0);
+            let needed = usize::try_from(window.end).map_err(|_| Error::Truncated)?;
+
+            // Fill up the buffer with what's needed
+            while needed > filled {
+                if needed > buf.len() {
+                    // Guard against a corrupt header asking for a huge index.
+                    let here = src.stream_position()?;
+                    let eof = src.seek(SeekFrom::End(0))?;
+                    if eof.saturating_sub(base) < window.end {
+                        return Err(Error::Truncated);
                     }
-                    match src.read(&mut buf[filled..]) {
-                        // The source hit EOF before the index ended.
-                        Ok(0) => return Err(Error::Truncated),
-                        Ok(n) => filled += n,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(e.into()),
-                    }
+                    src.seek(SeekFrom::Start(here))?;
+                    buf.resize(needed, 0);
                 }
+
+                match src.read(&mut buf[filled..]) {
+                    // The source hit EOF before the index ended.
+                    Ok(0) => return Err(Error::Truncated),
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+
+            match parser.feed(&buf[window.start as usize..needed])? {
+                Progress::Complete(tape) => break tape,
+                Progress::Need { range } => window = range,
             }
         };
 

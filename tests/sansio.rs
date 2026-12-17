@@ -1,9 +1,10 @@
 use std::io::Cursor;
+use std::ops::Range;
 
 use blob_tape::sansio::{
     BlobTape, BlobTapeParser, BlobVerifier, Checksum, IndexEncoder, Progress, verify_blob,
 };
-use blob_tape::{Error, HEADER_LEN, INDEX_RECORD_LEN, Reader, Writer};
+use blob_tape::{Error, HEADER_LEN, INDEX_RECORD_LEN, Reader, Result, Writer};
 
 fn blobs() -> Vec<Vec<u8>> {
     vec![
@@ -40,43 +41,91 @@ fn build_sequential(blobs: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-fn feed_prefix(file: &[u8], len: usize) -> Progress {
-    BlobTapeParser::new().feed(&file[..len]).unwrap()
+/// Feeds one window to a fresh parser.
+fn feed_window(file: &[u8], window: Range<u64>) -> Result<Progress> {
+    BlobTapeParser::new().feed(&file[window.start as usize..window.end as usize])
+}
+
+/// Parses a complete file, following the windows the parser asks for.
+fn parse_tape(buf: &[u8]) -> Result<BlobTape> {
+    let mut parser = BlobTapeParser::new();
+    let mut window = 0..HEADER_LEN as u64;
+    loop {
+        let bytes = &buf[window.start as usize..window.end as usize];
+        match parser.feed(bytes)? {
+            Progress::Complete(tape) => return Ok(tape),
+            Progress::Need { range } => window = range,
+        }
+    }
 }
 
 fn complete(buf: &[u8]) -> BlobTape {
-    match BlobTapeParser::new().feed(buf).unwrap() {
-        Progress::Complete(tape) => tape,
-        other => panic!("expected a complete tape, got {other:?}"),
+    parse_tape(buf).unwrap()
+}
+
+#[test]
+fn parser_requests_header_window_first() {
+    let file = build_with_writer(&blobs());
+    for len in [0, 3, 15] {
+        assert_eq!(
+            feed_window(&file, 0..len as u64).unwrap(),
+            Progress::Need {
+                range: 0..HEADER_LEN as u64
+            },
+            "prefix of {len} bytes"
+        );
     }
 }
 
 #[test]
-fn parser_feeds_incrementally() {
-    let blobs = blobs();
-    let file = build_with_writer(&blobs);
-    let index_end = (HEADER_LEN + blobs.len() * INDEX_RECORD_LEN) as u64;
+fn parser_advances_and_shrinks_index_window() {
+    let file = build_with_writer(&blobs());
+    let index_end = (HEADER_LEN + blobs().len() * INDEX_RECORD_LEN) as u64;
 
-    for len in [0, 3, 15] {
-        assert_eq!(
-            feed_prefix(&file, len),
-            Progress::Incomplete {
-                needed: 16 - len as u64
-            },
-            "prefix of {len} bytes"
-        );
-    }
-    for len in [16, 17, index_end as usize - 1] {
-        assert_eq!(
-            feed_prefix(&file, len),
-            Progress::Incomplete {
-                needed: index_end - len as u64
-            },
-            "prefix of {len} bytes"
-        );
-    }
-    let tape = complete(&file[..index_end as usize]);
-    assert_eq!(tape, complete(&file)); // trailing payload bytes are ignored
+    // The header window asks for the whole index next.
+    assert_eq!(
+        feed_window(&file, 0..HEADER_LEN as u64).unwrap(),
+        Progress::Need {
+            range: HEADER_LEN as u64..index_end
+        }
+    );
+
+    // A header feed may also carry the first index bytes in the same call.
+    let mut parser = BlobTapeParser::new();
+    assert_eq!(
+        parser
+            .feed(&file[0..HEADER_LEN + INDEX_RECORD_LEN])
+            .unwrap(),
+        Progress::Need {
+            range: (HEADER_LEN + INDEX_RECORD_LEN) as u64..index_end
+        }
+    );
+
+    // Feeding the index in chunks advances the window and shrinks it.
+    let mut parser = BlobTapeParser::new();
+    assert_eq!(
+        parser.feed(&file[..HEADER_LEN]).unwrap(),
+        Progress::Need {
+            range: HEADER_LEN as u64..index_end
+        }
+    );
+    assert_eq!(
+        parser
+            .feed(&file[HEADER_LEN..HEADER_LEN + 2 * INDEX_RECORD_LEN])
+            .unwrap(),
+        Progress::Need {
+            range: (HEADER_LEN + 2 * INDEX_RECORD_LEN) as u64..index_end
+        }
+    );
+    let tape = match parser
+        .feed(&file[HEADER_LEN + 2 * INDEX_RECORD_LEN..index_end as usize])
+        .unwrap()
+    {
+        Progress::Complete(tape) => tape,
+        other => panic!("expected a complete tape, got {other:?}"),
+    };
+
+    assert_eq!(tape, complete(&file));
     assert_eq!(tape.encoded_len(), index_end);
     assert_eq!(tape.version(), 1);
 
@@ -99,24 +148,15 @@ fn feed_rejects_bad_data() {
     let file = build_with_writer(&blobs());
     let mut bad = file.clone();
     bad[4] = 2;
-    assert!(matches!(
-        BlobTapeParser::new().feed(&bad),
-        Err(Error::UnsupportedVersion(2))
-    ));
+    assert!(matches!(parse_tape(&bad), Err(Error::UnsupportedVersion(2))));
     let mut bad = file.clone();
     bad[6] = 1;
-    assert!(matches!(
-        BlobTapeParser::new().feed(&bad),
-        Err(Error::BadReserved)
-    ));
+    assert!(matches!(parse_tape(&bad), Err(Error::BadReserved)));
     for pos in [12, HEADER_LEN + 3, HEADER_LEN + 2 * INDEX_RECORD_LEN + 9] {
         let mut bad = file.clone();
         bad[pos] ^= 0x01;
         assert!(
-            matches!(
-                BlobTapeParser::new().feed(&bad),
-                Err(Error::HeaderChecksumMismatch { .. })
-            ),
+            matches!(parse_tape(&bad), Err(Error::HeaderChecksumMismatch { .. })),
             "corruption at {pos} not detected"
         );
     }
@@ -209,7 +249,14 @@ fn verifier_errors() {
 fn feed_after_complete_errors() {
     let file = build_with_writer(&[b"abc".to_vec()]);
     let mut parser = BlobTapeParser::new();
-    assert!(matches!(parser.feed(&file).unwrap(), Progress::Complete(_)));
+    let mut window = 0..HEADER_LEN as u64;
+    loop {
+        let bytes = &file[window.start as usize..window.end as usize];
+        match parser.feed(bytes).unwrap() {
+            Progress::Complete(_) => break,
+            Progress::Need { range } => window = range,
+        }
+    }
     assert!(matches!(parser.feed(b""), Err(Error::AlreadyComplete)));
 }
 
