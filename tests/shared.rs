@@ -27,8 +27,8 @@ fn interleaved_streams() {
     let reader = Reader::open(Cursor::new(build(&blobs))).unwrap();
     let shared = &reader;
 
-    let mut a = shared.open_blob_at(3).unwrap();
-    let mut b = shared.open_blob_at(5).unwrap();
+    let mut a = shared.open_blob_at(3, true).unwrap();
+    let mut b = shared.open_blob_at(5, true).unwrap();
     let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
     let mut chunk = [0u8; 777];
     loop {
@@ -57,14 +57,14 @@ fn shared_checksum_handling() {
     ));
     let mut buf = [0u8; 6];
     let err = shared
-        .open_blob_at(0)
+        .open_blob_at(0, true)
         .unwrap()
         .read_exact(&mut buf)
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     let mut raw = Vec::new();
     shared
-        .open_blob_at_unchecked(0)
+        .open_blob_at(0, false)
         .unwrap()
         .read_to_end(&mut raw)
         .unwrap();
@@ -120,8 +120,5 @@ fn shared_respects_base_offset() {
 fn shared_out_of_range() {
     let reader = Reader::open(Cursor::new(build(&[]))).unwrap();
     assert!(reader.is_empty());
-    assert!(matches!(
-        reader.open_blob_at(0),
-        Err(Error::NoSuchRecord { index: 0, count: 0 })
-    ));
+    assert!(reader.open_blob_at(0, true).is_none());
 }

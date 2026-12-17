@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::ops::Range;
 
-use blob_tape::sansio::{BlobTape, BlobTapeParser, Checksum, IndexEncoder, Progress, verify_blob};
+use blob_tape::sansio::{BlobTape, BlobTapeParser, IndexEncoder, Progress, verify_blob};
 use blob_tape::{Error, HEADER_LEN, INDEX_RECORD_LEN, Reader, Result, Writer};
 
 fn blobs() -> Vec<Vec<u8>> {
@@ -169,10 +169,7 @@ fn tape_record_lookup() {
     assert_eq!(tape.len(), 4);
     assert!(!tape.is_empty());
     assert_eq!(tape.record(3).unwrap().length, 4);
-    assert!(matches!(
-        tape.record(4),
-        Err(Error::NoSuchRecord { index: 4, count: 4 })
-    ));
+    assert!(tape.record(4).is_none());
 }
 
 #[test]
@@ -232,14 +229,8 @@ fn verifier_errors() {
     assert!(matches!(tape.verify_blob(0, b"abc"), Err(Error::Truncated)));
 
     // Out of range.
-    assert!(matches!(
-        tape.payload_range(1),
-        Err(Error::NoSuchRecord { index: 1, count: 1 })
-    ));
-    assert!(matches!(
-        tape.verifier(1),
-        Err(Error::NoSuchRecord { index: 1, count: 1 })
-    ));
+    assert!(tape.payload_range(1).is_none());
+    assert!(tape.verifier(1).is_none());
     assert!(matches!(
         tape.verify_blob(1, b"x"),
         Err(Error::NoSuchRecord { index: 1, count: 1 })
@@ -314,11 +305,11 @@ fn sequential_write_matches_writer() {
 
 #[test]
 fn encoder_push_with_precomputed_checksum() {
-    let mut crc = Checksum::new();
-    crc.update(b"hel");
-    crc.update(b"lo");
+    let mut crc = 0u32;
+    crc = crc32c::crc32c_append(crc, b"hel");
+    crc = crc32c::crc32c_append(crc, b"lo");
     let mut enc = IndexEncoder::new(1);
-    let rec = enc.push(5, crc.value()).unwrap();
+    let rec = enc.push(5, crc).unwrap();
     assert_eq!(rec.checksum, crc32c::crc32c(b"hello"));
 
     let mut file = enc.finish().unwrap();

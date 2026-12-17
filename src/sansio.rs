@@ -34,13 +34,13 @@
 //! };
 //!
 //! // Header and index are verified. Locate, fetch and check one blob.
-//! let range = blob_tape.payload_range(0)?;
+//! let range = blob_tape.payload_range(0).unwrap();
 //! let payload = &file[range.start as usize..range.end as usize];
 //! blob_tape.verify_blob(0, payload)?;
 //! assert_eq!(payload, b"hello");
 //!
 //! // For chunked checks, get a verifier instead.
-//! let mut verifier = blob_tape.verifier(0)?;
+//! let mut verifier = blob_tape.verifier(0).unwrap();
 //! for chunk in payload.chunks(2) {
 //!     verifier.feed(chunk)?;
 //! }
@@ -153,27 +153,10 @@ impl BlobTapeParser {
                     let header = Header::decode(header_bytes)?;
                     let crc = crc32c::crc32c(&header_bytes[..HEADER_CHECKED_LEN]);
 
-                    // Shortcut for no records
-                    if header.record_count == 0 {
-                        if crc != header.checksum {
-                            return Err(Error::HeaderChecksumMismatch {
-                                expected: header.checksum,
-                                actual: crc,
-                            });
-                        }
-
-                        return Ok(Progress::Complete(BlobTape {
-                            version: header.version,
-                            records: Vec::new(),
-                        }));
-                    }
-
-                    let end = index_end(header.record_count);
-
                     self.state = ParserState::Index {
                         header,
                         start: HEADER_LEN as u64,
-                        end,
+                        end: index_end(header.record_count),
                         crc,
                         records: Vec::new(),
                     };
@@ -181,17 +164,14 @@ impl BlobTapeParser {
                 }
                 ParserState::Index {
                     header,
-                    start,
+                    mut start,
                     end,
-                    crc,
-                    records,
+                    mut crc,
+                    mut records,
                 } => {
                     let remaining = end - start;
                     let take = (rest.len() as u64).min(remaining) as usize;
                     let whole = take / INDEX_RECORD_LEN;
-                    let mut crc = crc;
-                    let mut records = records;
-                    let mut start = start;
 
                     // Parse as many index records as possible
                     for chunk in rest[..whole * INDEX_RECORD_LEN].chunks(INDEX_RECORD_LEN) {
@@ -278,11 +258,8 @@ impl BlobTape {
     }
 
     /// The record of blob `index`.
-    pub fn record(&self, index: usize) -> Result<&RecordInfo> {
-        self.records.get(index).ok_or(Error::NoSuchRecord {
-            index,
-            count: self.records.len(),
-        })
+    pub fn record(&self, index: usize) -> Option<&RecordInfo> {
+        self.records.get(index)
     }
 
     /// Size of the header plus index in bytes; payloads start at or after it.
@@ -291,43 +268,25 @@ impl BlobTape {
     }
 
     /// Byte range of blob `index`'s payload, relative to the start of the `.bt` data.
-    pub fn payload_range(&self, index: usize) -> Result<Range<u64>> {
+    pub fn payload_range(&self, index: usize) -> Option<Range<u64>> {
         let rec = self.record(index)?;
-        Ok(rec.offset..rec.offset + u64::from(rec.length))
+        Some(rec.offset..rec.offset + u64::from(rec.length))
     }
 
     /// Starts a chunked checksum check of blob `index`'s payload.
-    pub fn verifier(&self, index: usize) -> Result<PayloadParser> {
+    pub fn verifier(&self, index: usize) -> Option<PayloadParser> {
         let rec = self.record(index)?;
-        Ok(PayloadParser::new(index, rec, true))
+        Some(PayloadParser::new(index, rec, true))
     }
 
     /// Checks blob `index`'s whole payload in one call.
     pub fn verify_blob(&self, index: usize, data: &[u8]) -> Result<()> {
-        let mut reader = self.verifier(index)?;
+        let mut reader = self.verifier(index).ok_or(Error::NoSuchRecord {
+            index,
+            count: self.records.len(),
+        })?;
         reader.feed(data)?;
         reader.finish()
-    }
-}
-
-/// Running CRC32C, the checksum used throughout the format.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Checksum(u32);
-
-impl Checksum {
-    /// A checksum over no data.
-    pub fn new() -> Self {
-        Checksum(0)
-    }
-
-    /// Adds `data` to the checksum.
-    pub fn update(&mut self, data: &[u8]) {
-        self.0 = crc32c::crc32c_append(self.0, data);
-    }
-
-    /// The checksum of all data added so far.
-    pub fn value(&self) -> u32 {
-        self.0
     }
 }
 
@@ -346,8 +305,8 @@ pub struct PayloadParser {
     index: usize,
     length: u32,
     remaining: u32,
-    expected: Option<u32>,
-    crc: Checksum,
+    expected_checksum: Option<u32>,
+    crc: u32,
 }
 
 impl PayloadParser {
@@ -357,8 +316,8 @@ impl PayloadParser {
             index,
             length: rec.length,
             remaining: rec.length,
-            expected: verify.then_some(rec.checksum),
-            crc: Checksum::new(),
+            expected_checksum: verify.then_some(rec.checksum),
+            crc: 0,
         }
     }
 
@@ -391,8 +350,8 @@ impl PayloadParser {
         if data.len() > self.remaining as usize {
             return Err(Error::PayloadOverrun { index: self.index });
         }
-        if self.expected.is_some() {
-            self.crc.update(data);
+        if self.expected_checksum.is_some() {
+            self.crc = crc32c::crc32c_append(self.crc, data);
         }
         self.remaining -= data.len() as u32;
         if self.remaining == 0 {
@@ -412,8 +371,8 @@ impl PayloadParser {
     }
 
     fn verify(&mut self) -> Result<()> {
-        if let Some(expected) = self.expected {
-            let actual = self.crc.value();
+        if let Some(expected) = self.expected_checksum {
+            let actual = self.crc;
             if actual != expected {
                 return Err(Error::PayloadChecksumMismatch {
                     index: self.index,
@@ -421,7 +380,7 @@ impl PayloadParser {
                     actual,
                 });
             }
-            self.expected = None;
+            self.expected_checksum = None;
         }
         Ok(())
     }

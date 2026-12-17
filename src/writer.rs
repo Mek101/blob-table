@@ -1,7 +1,7 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use crate::error::{Error, Result};
-use crate::sansio::{Checksum, IndexEncoder};
+use crate::sansio::IndexEncoder;
 
 const COPY_BUF_LEN: usize = 64 * 1024;
 
@@ -57,7 +57,7 @@ impl<W: Write + Seek> Writer<W> {
         self.check_can_add()?;
         let mut buf = vec![0u8; COPY_BUF_LEN];
         let mut length: u64 = 0;
-        let mut crc = Checksum::new();
+        let mut crc = 0u32;
         let result = loop {
             let n = match src.read(&mut buf) {
                 Ok(0) => break Ok(()),
@@ -72,13 +72,13 @@ impl<W: Write + Seek> Writer<W> {
             if let Err(e) = self.inner.write_all(&buf[..n]) {
                 break Err(e.into());
             }
-            crc.update(&buf[..n]);
+            crc = crc32c::crc32c_append(crc, &buf[..n]);
         };
         if let Err(e) = result {
             self.poisoned = true;
             return Err(e);
         }
-        self.record(length as u32, crc.value())?;
+        self.record(length as u32, crc)?;
         Ok(length)
     }
 

@@ -123,7 +123,12 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Opens a stream over blob `index`, verifying its checksum only if `verify` is true.
     pub fn open_blob_with(&mut self, index: usize, verify: bool) -> Result<BlobReader<'_, R>> {
-        let (offset, reader) = locate(&self.tape, self.base, index, verify)?;
+        let (offset, reader) =
+            locate(&self.tape, self.base, index, verify).ok_or(Error::NoSuchRecord {
+                index,
+                count: self.tape.len(),
+            })?;
+
         self.inner.seek(SeekFrom::Start(offset))?;
         Ok(BlobReader {
             inner: &mut self.inner,
@@ -182,22 +187,11 @@ impl<R> Reader<R> {
 /// once, and since `&Reader<R>` is `Send` when `R: Sync`, they can be used from many
 /// threads. They never touch the source's cursor.
 impl<R: ReadAt> Reader<R> {
-    /// Opens a positional stream over blob `index`, verifying its checksum
-    /// (checked as in [`Reader::open_blob`]).
-    pub fn open_blob_at(&self, index: usize) -> Result<BlobReaderAt<'_, R>> {
-        self.open_blob_at_with(index, true)
-    }
-
-    /// Opens a positional stream over blob `index` without verifying its checksum.
-    pub fn open_blob_at_unchecked(&self, index: usize) -> Result<BlobReaderAt<'_, R>> {
-        self.open_blob_at_with(index, false)
-    }
-
-    /// Opens a positional stream over blob `index`, verifying its checksum only if
-    /// `verify` is true.
-    pub fn open_blob_at_with(&self, index: usize, verify: bool) -> Result<BlobReaderAt<'_, R>> {
+    /// Opens a positional stream over blob `index`, verifying its checksum only
+    /// if `verify` is true.
+    pub fn open_blob_at(&self, index: usize, verify: bool) -> Option<BlobReaderAt<'_, R>> {
         let (pos, reader) = locate(&self.tape, self.base, index, verify)?;
-        Ok(BlobReaderAt {
+        Some(BlobReaderAt {
             inner: &self.inner,
             pos,
             parser: reader,
@@ -206,16 +200,19 @@ impl<R: ReadAt> Reader<R> {
 
     /// Reads blob `index` fully into memory with positional reads, verifying its checksum.
     pub fn read_blob_at(&self, index: usize) -> Result<Vec<u8>> {
-        let blob = self.open_blob_at(index)?;
+        let blob = self.open_blob_at(index, true).ok_or(Error::NoSuchRecord {
+            index,
+            count: self.tape.len(),
+        })?;
         let len = blob.len();
         read_all(blob, len)
     }
 }
 
 /// Looks up a record, returning its absolute offset and a fresh payload reader.
-fn locate(tape: &BlobTape, base: u64, index: usize, verify: bool) -> Result<(u64, PayloadParser)> {
+fn locate(tape: &BlobTape, base: u64, index: usize, verify: bool) -> Option<(u64, PayloadParser)> {
     let rec = tape.record(index)?;
-    Ok((base + rec.offset, PayloadParser::new(index, rec, verify)))
+    Some((base + rec.offset, PayloadParser::new(index, rec, verify)))
 }
 
 fn read_all<B: Read>(mut blob: B, len: u64) -> Result<Vec<u8>> {
