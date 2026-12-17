@@ -1,7 +1,9 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::error::{Error, Result};
-use crate::format::{HEADER_LEN, Header, INDEX_RECORD_LEN, RecordInfo, header_index_checksum};
+use crate::format::{
+    HEADER_LEN, Header, INDEX_RECORD_LEN, MAGIC, RecordInfo, header_index_checksum,
+};
 use crate::read_at::ReadAt;
 
 /// Default number of bytes read speculatively when opening a file.
@@ -73,6 +75,11 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         if filled < HEADER_LEN {
+            // Prefer "not a .bt file" over "truncated" for short unrelated files.
+            let magic_len = filled.min(MAGIC.len());
+            if buf[..magic_len] != MAGIC[..magic_len] {
+                return Err(Error::BadMagic);
+            }
             return Err(Error::Truncated);
         }
 
