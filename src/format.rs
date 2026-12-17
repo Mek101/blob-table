@@ -93,13 +93,21 @@ mod tests {
 
     #[test]
     fn header_roundtrip() {
-        let h = Header { version: VERSION, record_count: 42, checksum: 0xDEADBEEF };
+        let h = Header {
+            version: VERSION,
+            record_count: 42,
+            checksum: 0xDEADBEEF,
+        };
         assert_eq!(Header::decode(&h.encode()).unwrap(), h);
     }
 
     #[test]
     fn record_roundtrip() {
-        let r = RecordInfo { offset: u64::MAX - 1, length: 7, checksum: 9 };
+        let r = RecordInfo {
+            offset: u64::MAX - 1,
+            length: 7,
+            checksum: 9,
+        };
         assert_eq!(RecordInfo::decode(&r.encode()), r);
     }
 }

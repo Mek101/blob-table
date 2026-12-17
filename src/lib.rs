@@ -67,7 +67,5 @@ mod writer;
 pub use error::{Error, Result};
 pub use format::{HEADER_LEN, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION};
 pub use read_at::ReadAt;
-pub use reader::{
-    BlobReader, BlobReaderAt, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions,
-};
+pub use reader::{BlobReader, BlobReaderAt, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions};
 pub use writer::Writer;

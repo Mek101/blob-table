@@ -15,7 +15,11 @@ pub enum Error {
     /// The header/index checksum does not match.
     HeaderChecksumMismatch { expected: u32, actual: u32 },
     /// A payload's checksum does not match its index record.
-    PayloadChecksumMismatch { index: usize, expected: u32, actual: u32 },
+    PayloadChecksumMismatch {
+        index: usize,
+        expected: u32,
+        actual: u32,
+    },
     /// An index record is malformed (e.g. points inside the header/index or overflows).
     InvalidRecord { index: usize },
     /// The file is shorter than its header claims.
@@ -41,7 +45,11 @@ impl fmt::Display for Error {
                 f,
                 "header/index checksum mismatch (expected {expected:#010x}, got {actual:#010x})"
             ),
-            Error::PayloadChecksumMismatch { index, expected, actual } => write!(
+            Error::PayloadChecksumMismatch {
+                index,
+                expected,
+                actual,
+            } => write!(
                 f,
                 "payload {index} checksum mismatch (expected {expected:#010x}, got {actual:#010x})"
             ),

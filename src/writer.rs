@@ -93,7 +93,10 @@ impl<W: Write + Seek> Writer<W> {
         self.check_not_poisoned()?;
         let written = self.written();
         if written != self.record_count {
-            return Err(Error::RecordCountMismatch { expected: self.record_count, written });
+            return Err(Error::RecordCountMismatch {
+                expected: self.record_count,
+                written,
+            });
         }
 
         let mut buf = Vec::with_capacity(HEADER_LEN + self.records.len() * INDEX_RECORD_LEN);
@@ -101,7 +104,11 @@ impl<W: Write + Seek> Writer<W> {
         for rec in &self.records {
             buf.extend_from_slice(&rec.encode());
         }
-        let mut header = Header { version: VERSION, record_count: self.record_count, checksum: 0 };
+        let mut header = Header {
+            version: VERSION,
+            record_count: self.record_count,
+            checksum: 0,
+        };
         let (header_bytes, index_bytes) = buf.split_at_mut(HEADER_LEN);
         header.checksum = header_index_checksum(&header.encode(), index_bytes);
         header_bytes.copy_from_slice(&header.encode());
@@ -115,7 +122,9 @@ impl<W: Write + Seek> Writer<W> {
 
     fn check_not_poisoned(&self) -> Result<()> {
         if self.poisoned {
-            Err(Error::Io(io::Error::other("writer unusable after an earlier error")))
+            Err(Error::Io(io::Error::other(
+                "writer unusable after an earlier error",
+            )))
         } else {
             Ok(())
         }
@@ -133,7 +142,11 @@ impl<W: Write + Seek> Writer<W> {
     }
 
     fn push_record(&mut self, length: u32, checksum: u32) {
-        self.records.push(RecordInfo { offset: self.pos, length, checksum });
+        self.records.push(RecordInfo {
+            offset: self.pos,
+            length,
+            checksum,
+        });
         self.pos += u64::from(length);
     }
 }

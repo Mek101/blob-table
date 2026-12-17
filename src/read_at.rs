@@ -33,8 +33,12 @@ impl ReadAt for File {
 }
 
 fn slice_read_at(data: &[u8], buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    let Ok(start) = usize::try_from(offset) else { return Ok(0) };
-    let Some(src) = data.get(start..) else { return Ok(0) };
+    let Ok(start) = usize::try_from(offset) else {
+        return Ok(0);
+    };
+    let Some(src) = data.get(start..) else {
+        return Ok(0);
+    };
     let n = src.len().min(buf.len());
     buf[..n].copy_from_slice(&src[..n]);
     Ok(n)

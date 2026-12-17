@@ -1,10 +1,8 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::error::{Error, Result};
+use crate::format::{HEADER_LEN, Header, INDEX_RECORD_LEN, RecordInfo, header_index_checksum};
 use crate::read_at::ReadAt;
-use crate::format::{
-    HEADER_LEN, Header, INDEX_RECORD_LEN, RecordInfo, header_index_checksum,
-};
 
 /// Default number of bytes read speculatively when opening a file.
 pub const DEFAULT_PREFETCH_SIZE: usize = 8 * 1024;
@@ -20,7 +18,9 @@ pub struct ReaderOptions {
 
 impl Default for ReaderOptions {
     fn default() -> Self {
-        ReaderOptions { prefetch_size: DEFAULT_PREFETCH_SIZE }
+        ReaderOptions {
+            prefetch_size: DEFAULT_PREFETCH_SIZE,
+        }
     }
 }
 
@@ -104,7 +104,10 @@ impl<R: Read + Seek> Reader<R> {
         let index_bytes = &buf[HEADER_LEN..needed];
         let actual = header_index_checksum(header_bytes, index_bytes);
         if actual != header.checksum {
-            return Err(Error::HeaderChecksumMismatch { expected: header.checksum, actual });
+            return Err(Error::HeaderChecksumMismatch {
+                expected: header.checksum,
+                actual,
+            });
         }
 
         let records = index_bytes
@@ -116,12 +119,23 @@ impl<R: Read + Seek> Reader<R> {
                 let rec = RecordInfo::decode(chunk);
                 let valid = rec.offset >= needed as u64
                     && rec.offset.checked_add(u64::from(rec.length)).is_some()
-                    && base.checked_add(rec.offset + u64::from(rec.length)).is_some();
-                if valid { Ok(rec) } else { Err(Error::InvalidRecord { index }) }
+                    && base
+                        .checked_add(rec.offset + u64::from(rec.length))
+                        .is_some();
+                if valid {
+                    Ok(rec)
+                } else {
+                    Err(Error::InvalidRecord { index })
+                }
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Reader { inner: src, base, version: header.version, records })
+        Ok(Reader {
+            inner: src,
+            base,
+            version: header.version,
+            records,
+        })
     }
 
     /// Opens a stream over blob `index`, verifying its checksum.
@@ -145,7 +159,10 @@ impl<R: Read + Seek> Reader<R> {
     pub fn open_blob_with(&mut self, index: usize, verify: bool) -> Result<BlobReader<'_, R>> {
         let (offset, state) = locate(&self.records, self.base, index, verify)?;
         self.inner.seek(SeekFrom::Start(offset))?;
-        Ok(BlobReader { inner: &mut self.inner, state })
+        Ok(BlobReader {
+            inner: &mut self.inner,
+            state,
+        })
     }
 
     /// Reads blob `index` fully into memory, verifying its checksum.
@@ -207,7 +224,11 @@ impl<R: ReadAt> Reader<R> {
     /// `verify` is true.
     pub fn open_blob_at_with(&self, index: usize, verify: bool) -> Result<BlobReaderAt<'_, R>> {
         let (pos, state) = locate(&self.records, self.base, index, verify)?;
-        Ok(BlobReaderAt { inner: &self.inner, pos, state })
+        Ok(BlobReaderAt {
+            inner: &self.inner,
+            pos,
+            state,
+        })
     }
 
     /// Reads blob `index` fully into memory with positional reads, verifying its checksum.
@@ -222,8 +243,16 @@ fn index_end(record_count: u32) -> u64 {
 }
 
 /// Looks up a record, returning its absolute offset and a fresh stream state.
-fn locate(records: &[RecordInfo], base: u64, index: usize, verify: bool) -> Result<(u64, BlobState)> {
-    let rec = records.get(index).ok_or(Error::NoSuchRecord { index, count: records.len() })?;
+fn locate(
+    records: &[RecordInfo],
+    base: u64,
+    index: usize,
+    verify: bool,
+) -> Result<(u64, BlobState)> {
+    let rec = records.get(index).ok_or(Error::NoSuchRecord {
+        index,
+        count: records.len(),
+    })?;
     Ok((base + rec.offset, BlobState::new(index, rec, verify)))
 }
 

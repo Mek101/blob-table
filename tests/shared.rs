@@ -5,7 +5,11 @@ use blob_tape::{Error, Reader, Writer};
 
 fn blobs() -> Vec<Vec<u8>> {
     (0..8u32)
-        .map(|i| (0..(i * 10_000 + 3)).map(|j| (j.wrapping_mul(31) ^ i) as u8).collect())
+        .map(|i| {
+            (0..(i * 10_000 + 3))
+                .map(|j| (j.wrapping_mul(31) ^ i) as u8)
+                .collect()
+        })
         .collect()
 }
 
@@ -47,12 +51,23 @@ fn shared_checksum_handling() {
     file[pos] ^= 0xFF;
     let reader = Reader::open(Cursor::new(file)).unwrap();
     let shared = &reader;
-    assert!(matches!(shared.read_blob_at(0), Err(Error::PayloadChecksumMismatch { index: 0, .. })));
+    assert!(matches!(
+        shared.read_blob_at(0),
+        Err(Error::PayloadChecksumMismatch { index: 0, .. })
+    ));
     let mut buf = [0u8; 6];
-    let err = shared.open_blob_at(0).unwrap().read_exact(&mut buf).unwrap_err();
+    let err = shared
+        .open_blob_at(0)
+        .unwrap()
+        .read_exact(&mut buf)
+        .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     let mut raw = Vec::new();
-    shared.open_blob_at_unchecked(0).unwrap().read_to_end(&mut raw).unwrap();
+    shared
+        .open_blob_at_unchecked(0)
+        .unwrap()
+        .read_to_end(&mut raw)
+        .unwrap();
     assert_eq!(&raw[..5], b"abcde");
     assert_eq!(shared.read_blob_at(1).unwrap(), b"ok");
 }
@@ -71,7 +86,10 @@ fn threads_over_real_file() {
                 for i in 0..shared.len() {
                     let expected = &blobs[(i + round) % blobs.len()];
                     s.spawn(move || {
-                        assert_eq!(&shared.read_blob_at((i + round) % shared.len()).unwrap(), expected);
+                        assert_eq!(
+                            &shared.read_blob_at((i + round) % shared.len()).unwrap(),
+                            expected
+                        );
                     });
                 }
             }
@@ -102,5 +120,8 @@ fn shared_respects_base_offset() {
 fn shared_out_of_range() {
     let reader = Reader::open(Cursor::new(build(&[]))).unwrap();
     assert!(reader.is_empty());
-    assert!(matches!(reader.open_blob_at(0), Err(Error::NoSuchRecord { index: 0, count: 0 })));
+    assert!(matches!(
+        reader.open_blob_at(0),
+        Err(Error::NoSuchRecord { index: 0, count: 0 })
+    ));
 }

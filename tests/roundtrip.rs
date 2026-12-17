@@ -60,10 +60,16 @@ fn roundtrip() {
     }
     // Random access, out of order, and the unchecked path.
     let mut buf = Vec::new();
-    r.open_blob_unchecked(3).unwrap().read_to_end(&mut buf).unwrap();
+    r.open_blob_unchecked(3)
+        .unwrap()
+        .read_to_end(&mut buf)
+        .unwrap();
     assert_eq!(buf, b"last");
     assert_eq!(r.read_blob(0).unwrap(), b"hello");
-    assert!(matches!(r.open_blob(4), Err(Error::NoSuchRecord { index: 4, count: 4 })));
+    assert!(matches!(
+        r.open_blob(4),
+        Err(Error::NoSuchRecord { index: 4, count: 4 })
+    ));
 }
 
 #[test]
@@ -76,10 +82,16 @@ fn read_exact_detects_corruption() {
     let err = r.open_blob(0).unwrap().read_exact(&mut buf).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     // Unchecked read returns the corrupted bytes.
-    r.open_blob_unchecked(0).unwrap().read_exact(&mut buf).unwrap();
+    r.open_blob_unchecked(0)
+        .unwrap()
+        .read_exact(&mut buf)
+        .unwrap();
     assert_eq!(&buf[..5], b"abcde");
     assert_ne!(buf[5], b'f');
-    assert!(matches!(r.read_blob(0), Err(Error::PayloadChecksumMismatch { index: 0, .. })));
+    assert!(matches!(
+        r.read_blob(0),
+        Err(Error::PayloadChecksumMismatch { index: 0, .. })
+    ));
 }
 
 #[test]
@@ -89,8 +101,10 @@ fn header_and_index_corruption() {
         let mut bad = file.clone();
         bad[pos] ^= 0x01;
         assert!(
-            matches!(Reader::open(Cursor::new(bad)), Err(Error::HeaderChecksumMismatch { .. })
-                | Err(Error::Truncated)),
+            matches!(
+                Reader::open(Cursor::new(bad)),
+                Err(Error::HeaderChecksumMismatch { .. }) | Err(Error::Truncated)
+            ),
             "corruption at {pos} not detected"
         );
     }
@@ -101,28 +115,49 @@ fn header_validation() {
     let file = build(&[b"x".to_vec()]);
     let mut bad = file.clone();
     bad[0] = b'X';
-    assert!(matches!(Reader::open(Cursor::new(bad)), Err(Error::BadMagic)));
+    assert!(matches!(
+        Reader::open(Cursor::new(bad)),
+        Err(Error::BadMagic)
+    ));
     let mut bad = file.clone();
     bad[4] = 2;
-    assert!(matches!(Reader::open(Cursor::new(bad)), Err(Error::UnsupportedVersion(2))));
+    assert!(matches!(
+        Reader::open(Cursor::new(bad)),
+        Err(Error::UnsupportedVersion(2))
+    ));
     let mut bad = file.clone();
     bad[6] = 1;
-    assert!(matches!(Reader::open(Cursor::new(bad)), Err(Error::BadReserved)));
-    assert!(matches!(Reader::open(Cursor::new(&file[..10])), Err(Error::Truncated)));
-    assert!(matches!(Reader::open(Cursor::new(&file[..20])), Err(Error::Truncated)));
+    assert!(matches!(
+        Reader::open(Cursor::new(bad)),
+        Err(Error::BadReserved)
+    ));
+    assert!(matches!(
+        Reader::open(Cursor::new(&file[..10])),
+        Err(Error::Truncated)
+    ));
+    assert!(matches!(
+        Reader::open(Cursor::new(&file[..20])),
+        Err(Error::Truncated)
+    ));
 }
 
 #[test]
 fn single_read_when_index_fits() {
     let file = build(&sample_blobs());
-    let mut src = CountingReader { inner: Cursor::new(file.clone()), reads: 0 };
+    let mut src = CountingReader {
+        inner: Cursor::new(file.clone()),
+        reads: 0,
+    };
     let r = Reader::open(&mut src).unwrap();
     assert_eq!(r.len(), 4);
     drop(r);
     assert_eq!(src.reads, 1);
 
     // Index bigger than the prefetch: exactly one more read.
-    let mut src = CountingReader { inner: Cursor::new(file), reads: 0 };
+    let mut src = CountingReader {
+        inner: Cursor::new(file),
+        reads: 0,
+    };
     let r = Reader::open_with(&mut src, ReaderOptions { prefetch_size: 20 }).unwrap();
     assert_eq!(r.len(), 4);
     drop(r);
@@ -134,7 +169,10 @@ fn huge_record_count_is_rejected_without_allocating() {
     let mut file = build(&[]);
     file[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     let opts = ReaderOptions { prefetch_size: 16 };
-    assert!(matches!(Reader::open_with(Cursor::new(file), opts), Err(Error::Truncated)));
+    assert!(matches!(
+        Reader::open_with(Cursor::new(file), opts),
+        Err(Error::Truncated)
+    ));
 }
 
 #[test]
@@ -148,11 +186,20 @@ fn empty_file() {
 #[test]
 fn writer_count_mismatch() {
     let w = Writer::new(Cursor::new(Vec::new()), 2).unwrap();
-    assert!(matches!(w.finish(), Err(Error::RecordCountMismatch { expected: 2, written: 0 })));
+    assert!(matches!(
+        w.finish(),
+        Err(Error::RecordCountMismatch {
+            expected: 2,
+            written: 0
+        })
+    ));
 
     let mut w = Writer::new(Cursor::new(Vec::new()), 1).unwrap();
     w.add_blob(b"a").unwrap();
-    assert!(matches!(w.add_blob(b"b"), Err(Error::RecordCountMismatch { .. })));
+    assert!(matches!(
+        w.add_blob(b"b"),
+        Err(Error::RecordCountMismatch { .. })
+    ));
 }
 
 #[test]
@@ -166,5 +213,8 @@ fn embedded_at_nonzero_offset() {
     cur.seek(SeekFrom::Start(6)).unwrap();
     let mut r = Reader::open(cur).unwrap();
     assert_eq!(r.read_blob(1).unwrap(), b"two");
-    assert_eq!(r.records()[0].offset, (HEADER_LEN + 2 * INDEX_RECORD_LEN) as u64);
+    assert_eq!(
+        r.records()[0].offset,
+        (HEADER_LEN + 2 * INDEX_RECORD_LEN) as u64
+    );
 }
