@@ -6,8 +6,9 @@
 //! payloads. All integers are little-endian; checksums are CRC32C. See
 //! `docs/format.txt` for the layout.
 //!
-//! Opening a file reads the header and (for indexes that fit the prefetch size,
-//! 8 KiB by default) the whole index in a single I/O call.
+//! Opening a file streams the header and index through a rolling buffer of
+//! `buffer_size` bytes (8 KiB by default); indexes that fit in the buffer are
+//! read in a single I/O call.
 //!
 //! ```
 //! use std::io::{Cursor, Read};
@@ -81,7 +82,7 @@ mod writer;
 pub use error::{Error, Result};
 pub use format::{HEADER_LEN, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION};
 pub use read_at::ReadAt;
-pub use reader::{BlobReader, BlobReaderAt, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions};
+pub use reader::{BlobReader, BlobReaderAt, DEFAULT_BUFFER_SIZE, Reader, ReaderOptions};
 pub use sansio::{
     BlobTape, BlobTapeParser, BlobVerifier, Checksum, IndexEncoder, Progress, verify_blob,
 };

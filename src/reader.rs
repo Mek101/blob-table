@@ -5,22 +5,22 @@ use crate::format::{HEADER_LEN, RecordInfo};
 use crate::read_at::ReadAt;
 use crate::sansio::{BlobTape, BlobTapeParser, BlobVerifier, Progress};
 
-/// Default number of bytes read speculatively when opening a file.
-pub const DEFAULT_PREFETCH_SIZE: usize = 8 * 1024;
+/// Default size of the rolling buffer used while opening a file.
+pub const DEFAULT_BUFFER_SIZE: usize = 8 * 1024;
 
 /// Options controlling how a [`Reader`] opens a file.
 #[derive(Debug, Clone, Copy)]
 pub struct ReaderOptions {
-    /// Bytes read in the first I/O call when opening. If the header and the whole
-    /// index fit in this many bytes (`16 + 16 * record_count`), opening performs a
-    /// single read; otherwise one additional read fetches the rest of the index.
-    pub prefetch_size: usize,
+    /// Size of the rolling buffer used to parse the header and index. Bytes the
+    /// parser has already consumed are discarded, so opening never buffers more
+    /// than this many bytes even for very large indexes.
+    pub buffer_size: usize,
 }
 
 impl Default for ReaderOptions {
     fn default() -> Self {
         ReaderOptions {
-            prefetch_size: DEFAULT_PREFETCH_SIZE,
+            buffer_size: DEFAULT_BUFFER_SIZE,
         }
     }
 }
@@ -46,42 +46,44 @@ impl<R: Read + Seek> Reader<R> {
     pub fn open_with(mut src: R, opts: ReaderOptions) -> Result<Self> {
         let base = src.stream_position()?;
 
-        // Speculative read: header plus as much of the index as fits. Parsing
-        // after each read stops as soon as the whole index is held, without an
-        // extra EOF probe.
-        let mut buf = vec![0u8; opts.prefetch_size.max(HEADER_LEN)];
-        let mut filled = 0usize; // bytes read into `buf`
+        // Rolling buffer: bytes before the parser's current window have already
+        // been consumed and are overwritten, so opening never buffers more than
+        // `buffer_size` bytes no matter how large the index is.
+        let mut buf = vec![0u8; opts.buffer_size.max(HEADER_LEN)];
+        let mut filled = 0usize; // valid bytes in `buf`
+        let mut buf_start = 0u64; // file-relative offset of `buf[0]`
         let mut parser = BlobTapeParser::new();
         let mut window = 0..HEADER_LEN as u64;
 
         let tape = loop {
-            let needed = usize::try_from(window.end).map_err(|_| Error::Truncated)?;
+            // Drop bytes the parser has already consumed.
+            let discard = (window.start - buf_start) as usize;
+            if discard > 0 {
+                buf.copy_within(discard..filled, 0);
+                filled -= discard;
+                buf_start = window.start;
+            }
 
-            // Fill up the buffer with what's needed
-            while needed > filled {
-                if needed > buf.len() {
-                    // Guard against a corrupt header asking for a huge index.
-                    let here = src.stream_position()?;
-                    let eof = src.seek(SeekFrom::End(0))?;
-                    if eof.saturating_sub(base) < window.end {
-                        return Err(Error::Truncated);
+            let before = window.start;
+            if filled > 0 {
+                match parser.feed(&buf[..filled])? {
+                    Progress::Complete(tape) => break tape,
+                    Progress::Need { range } => {
+                        window = range;
+                        if window.start != before {
+                            continue;
+                        }
+                        // No progress: a partial record waits for more bytes.
                     }
-                    src.seek(SeekFrom::Start(here))?;
-                    buf.resize(needed, 0);
-                }
-
-                match src.read(&mut buf[filled..]) {
-                    // The source hit EOF before the index ended.
-                    Ok(0) => return Err(Error::Truncated),
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e.into()),
                 }
             }
 
-            match parser.feed(&buf[window.start as usize..needed])? {
-                Progress::Complete(tape) => break tape,
-                Progress::Need { range } => window = range,
+            match src.read(&mut buf[filled..]) {
+                // The source hit EOF before the index ended.
+                Ok(0) => return Err(Error::Truncated),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
             }
         };
 

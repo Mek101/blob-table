@@ -148,7 +148,10 @@ fn feed_rejects_bad_data() {
     let file = build_with_writer(&blobs());
     let mut bad = file.clone();
     bad[4] = 2;
-    assert!(matches!(parse_tape(&bad), Err(Error::UnsupportedVersion(2))));
+    assert!(matches!(
+        parse_tape(&bad),
+        Err(Error::UnsupportedVersion(2))
+    ));
     let mut bad = file.clone();
     bad[6] = 1;
     assert!(matches!(parse_tape(&bad), Err(Error::BadReserved)));

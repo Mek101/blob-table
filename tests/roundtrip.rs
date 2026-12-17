@@ -153,22 +153,23 @@ fn single_read_when_index_fits() {
     drop(r);
     assert_eq!(src.reads, 1);
 
-    // Index bigger than the prefetch: exactly one more read.
+    // Index bigger than the buffer: streamed in rolling chunks, so more reads
+    // are needed but the result is identical.
     let mut src = CountingReader {
         inner: Cursor::new(file),
         reads: 0,
     };
-    let r = Reader::open_with(&mut src, ReaderOptions { prefetch_size: 20 }).unwrap();
+    let r = Reader::open_with(&mut src, ReaderOptions { buffer_size: 20 }).unwrap();
     assert_eq!(r.len(), 4);
     drop(r);
-    assert_eq!(src.reads, 2);
+    assert!(src.reads > 1);
 }
 
 #[test]
 fn huge_record_count_is_rejected_without_allocating() {
     let mut file = build(&[]);
     file[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-    let opts = ReaderOptions { prefetch_size: 16 };
+    let opts = ReaderOptions { buffer_size: 16 };
     assert!(matches!(
         Reader::open_with(Cursor::new(file), opts),
         Err(Error::Truncated)
