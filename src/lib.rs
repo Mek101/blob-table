@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+//!
 //! Reader and writer for the Blob Tape (`.bt`) file format.
 //!
 //! A `.bt` file is a 16-byte header, an index of 16-byte records, then the raw
