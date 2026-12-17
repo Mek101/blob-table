@@ -1,6 +1,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::error::{Error, Result};
+use crate::read_at::ReadAt;
 use crate::format::{
     HEADER_LEN, Header, INDEX_RECORD_LEN, RecordInfo, header_index_checksum,
 };
@@ -123,6 +124,37 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Reader { inner: src, base, version: header.version, records })
     }
 
+    /// Opens a stream over blob `index`, verifying its checksum.
+    ///
+    /// The checksum is checked when the last byte is read; a mismatch makes that
+    /// read fail with [`io::ErrorKind::InvalidData`] wrapping
+    /// [`Error::PayloadChecksumMismatch`].
+    ///
+    /// Only one such stream can be open at a time; see [`Reader::open_blob_at`] for
+    /// concurrent access.
+    pub fn open_blob(&mut self, index: usize) -> Result<BlobReader<'_, R>> {
+        self.open_blob_with(index, true)
+    }
+
+    /// Opens a stream over blob `index` without verifying its checksum.
+    pub fn open_blob_unchecked(&mut self, index: usize) -> Result<BlobReader<'_, R>> {
+        self.open_blob_with(index, false)
+    }
+
+    /// Opens a stream over blob `index`, verifying its checksum only if `verify` is true.
+    pub fn open_blob_with(&mut self, index: usize, verify: bool) -> Result<BlobReader<'_, R>> {
+        let (offset, state) = locate(&self.records, self.base, index, verify)?;
+        self.inner.seek(SeekFrom::Start(offset))?;
+        Ok(BlobReader { inner: &mut self.inner, state })
+    }
+
+    /// Reads blob `index` fully into memory, verifying its checksum.
+    pub fn read_blob(&mut self, index: usize) -> Result<Vec<u8>> {
+        read_all(self.open_blob(index)?)
+    }
+}
+
+impl<R> Reader<R> {
     /// Format version of the file.
     pub fn version(&self) -> u16 {
         self.version
@@ -143,43 +175,9 @@ impl<R: Read + Seek> Reader<R> {
         self.records.is_empty()
     }
 
-    /// Opens a stream over blob `index`, verifying its checksum.
-    ///
-    /// The checksum is checked when the last byte is read; a mismatch makes that
-    /// read fail with [`io::ErrorKind::InvalidData`] wrapping
-    /// [`Error::PayloadChecksumMismatch`].
-    pub fn open_blob(&mut self, index: usize) -> Result<BlobReader<'_, R>> {
-        self.open_blob_with(index, true)
-    }
-
-    /// Opens a stream over blob `index` without verifying its checksum.
-    pub fn open_blob_unchecked(&mut self, index: usize) -> Result<BlobReader<'_, R>> {
-        self.open_blob_with(index, false)
-    }
-
-    /// Opens a stream over blob `index`, verifying its checksum only if `verify` is true.
-    pub fn open_blob_with(&mut self, index: usize, verify: bool) -> Result<BlobReader<'_, R>> {
-        let rec = *self
-            .records
-            .get(index)
-            .ok_or(Error::NoSuchRecord { index, count: self.records.len() })?;
-        self.inner.seek(SeekFrom::Start(self.base + rec.offset))?;
-        Ok(BlobReader {
-            inner: &mut self.inner,
-            index,
-            length: rec.length,
-            remaining: rec.length,
-            expected: rec.checksum,
-            crc: verify.then_some(0),
-        })
-    }
-
-    /// Reads blob `index` fully into memory, verifying its checksum.
-    pub fn read_blob(&mut self, index: usize) -> Result<Vec<u8>> {
-        let mut blob = self.open_blob(index)?;
-        let mut out = Vec::with_capacity(blob.len() as usize);
-        blob.read_to_end(&mut out).map_err(unwrap_io)?;
-        Ok(out)
+    /// Returns a reference to the underlying source.
+    pub fn get_ref(&self) -> &R {
+        &self.inner
     }
 
     /// Returns the underlying source.
@@ -188,12 +186,54 @@ impl<R: Read + Seek> Reader<R> {
     }
 }
 
+/// Concurrent access, available when the source supports positional reads ([`ReadAt`]).
+///
+/// These methods take `&self`: any number of [`BlobReaderAt`] streams may be open at
+/// once, and since `&Reader<R>` is `Send` when `R: Sync`, they can be used from many
+/// threads. They never touch the source's cursor.
+impl<R: ReadAt> Reader<R> {
+    /// Opens a positional stream over blob `index`, verifying its checksum
+    /// (checked as in [`Reader::open_blob`]).
+    pub fn open_blob_at(&self, index: usize) -> Result<BlobReaderAt<'_, R>> {
+        self.open_blob_at_with(index, true)
+    }
+
+    /// Opens a positional stream over blob `index` without verifying its checksum.
+    pub fn open_blob_at_unchecked(&self, index: usize) -> Result<BlobReaderAt<'_, R>> {
+        self.open_blob_at_with(index, false)
+    }
+
+    /// Opens a positional stream over blob `index`, verifying its checksum only if
+    /// `verify` is true.
+    pub fn open_blob_at_with(&self, index: usize, verify: bool) -> Result<BlobReaderAt<'_, R>> {
+        let (pos, state) = locate(&self.records, self.base, index, verify)?;
+        Ok(BlobReaderAt { inner: &self.inner, pos, state })
+    }
+
+    /// Reads blob `index` fully into memory with positional reads, verifying its checksum.
+    pub fn read_blob_at(&self, index: usize) -> Result<Vec<u8>> {
+        read_all(self.open_blob_at(index)?)
+    }
+}
+
 /// Byte offset (relative to the file start) where the index ends.
 fn index_end(record_count: u32) -> u64 {
     HEADER_LEN as u64 + u64::from(record_count) * INDEX_RECORD_LEN as u64
 }
 
-/// Recovers a crate [`Error`] that was wrapped into an `io::Error` by [`BlobReader`].
+/// Looks up a record, returning its absolute offset and a fresh stream state.
+fn locate(records: &[RecordInfo], base: u64, index: usize, verify: bool) -> Result<(u64, BlobState)> {
+    let rec = records.get(index).ok_or(Error::NoSuchRecord { index, count: records.len() })?;
+    Ok((base + rec.offset, BlobState::new(index, rec, verify)))
+}
+
+fn read_all<B: Read + BlobStream>(mut blob: B) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(blob.state().length as usize);
+    blob.read_to_end(&mut out).map_err(unwrap_io)?;
+    Ok(out)
+}
+
+/// Recovers a crate [`Error`] that was wrapped into an `io::Error` by a blob stream.
 fn unwrap_io(e: io::Error) -> Error {
     if e.get_ref().is_some_and(|inner| inner.is::<Error>()) {
         *e.into_inner().unwrap().downcast::<Error>().unwrap()
@@ -202,10 +242,9 @@ fn unwrap_io(e: io::Error) -> Error {
     }
 }
 
-/// A stream over a single blob's payload. Created by [`Reader::open_blob`] and friends.
+/// Progress and checksum state of one blob stream, shared by both stream types.
 #[derive(Debug)]
-pub struct BlobReader<'a, R> {
-    inner: &'a mut R,
+struct BlobState {
     index: usize,
     length: u32,
     remaining: u32,
@@ -214,27 +253,18 @@ pub struct BlobReader<'a, R> {
     crc: Option<u32>,
 }
 
-impl<R> BlobReader<'_, R> {
-    /// Total payload length.
-    pub fn len(&self) -> u64 {
-        u64::from(self.length)
+impl BlobState {
+    fn new(index: usize, rec: &RecordInfo, verify: bool) -> Self {
+        BlobState {
+            index,
+            length: rec.length,
+            remaining: rec.length,
+            expected: rec.checksum,
+            crc: verify.then_some(0),
+        }
     }
 
-    /// Whether the payload is empty.
-    pub fn is_empty(&self) -> bool {
-        self.length == 0
-    }
-
-    /// Bytes not yet read.
-    pub fn remaining(&self) -> u64 {
-        u64::from(self.remaining)
-    }
-
-    /// Index of the blob in the file.
-    pub fn index(&self) -> usize {
-        self.index
-    }
-
+    /// Called at end of blob: verifies the checksum if still pending.
     fn verify(&mut self) -> io::Result<()> {
         match self.crc {
             Some(actual) if actual != self.expected => Err(Error::PayloadChecksumMismatch {
@@ -249,10 +279,29 @@ impl<R> BlobReader<'_, R> {
             }
         }
     }
-}
 
-impl<R: Read> Read for BlobReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// Accounts for `data` just read from the source.
+    fn consume(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Err(Error::Truncated.into());
+        }
+        if let Some(crc) = self.crc.as_mut() {
+            *crc = crc32c::crc32c_append(*crc, data);
+        }
+        self.remaining -= data.len() as u32;
+        if self.remaining == 0 {
+            // Fail on the final chunk so callers using read_exact also see the mismatch.
+            self.verify()?;
+        }
+        Ok(data.len())
+    }
+
+    /// Shared `Read::read` skeleton; `io` performs the actual read into the given buffer.
+    fn read_with(
+        &mut self,
+        buf: &mut [u8],
+        io: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<usize> {
         if self.remaining == 0 {
             self.verify()?;
             return Ok(0);
@@ -261,18 +310,82 @@ impl<R: Read> Read for BlobReader<'_, R> {
             return Ok(0);
         }
         let want = buf.len().min(self.remaining as usize);
-        let got = self.inner.read(&mut buf[..want])?;
-        if got == 0 {
-            return Err(Error::Truncated.into());
+        let got = io(&mut buf[..want])?;
+        self.consume(&buf[..got])
+    }
+}
+
+/// Access to the shared state, so accessors and helpers work for both stream types.
+trait BlobStream {
+    fn state(&self) -> &BlobState;
+}
+
+macro_rules! blob_accessors {
+    ($ty:ident) => {
+        impl<R> BlobStream for $ty<'_, R> {
+            fn state(&self) -> &BlobState {
+                &self.state
+            }
         }
-        if let Some(crc) = self.crc.as_mut() {
-            *crc = crc32c::crc32c_append(*crc, &buf[..got]);
+
+        impl<R> $ty<'_, R> {
+            /// Total payload length.
+            pub fn len(&self) -> u64 {
+                u64::from(self.state.length)
+            }
+
+            /// Whether the payload is empty.
+            pub fn is_empty(&self) -> bool {
+                self.state.length == 0
+            }
+
+            /// Bytes not yet read.
+            pub fn remaining(&self) -> u64 {
+                u64::from(self.state.remaining)
+            }
+
+            /// Index of the blob in the file.
+            pub fn index(&self) -> usize {
+                self.state.index
+            }
         }
-        self.remaining -= got as u32;
-        if self.remaining == 0 {
-            // Fail on the final chunk so callers using read_exact also see the mismatch.
-            self.verify()?;
-        }
-        Ok(got)
+    };
+}
+
+/// A stream over a single blob's payload, using the source's cursor.
+/// Created by [`Reader::open_blob`] and friends.
+#[derive(Debug)]
+pub struct BlobReader<'a, R> {
+    inner: &'a mut R,
+    state: BlobState,
+}
+
+blob_accessors!(BlobReader);
+
+impl<R: Read> Read for BlobReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let inner = &mut *self.inner;
+        self.state.read_with(buf, |b| inner.read(b))
+    }
+}
+
+/// A stream over a single blob's payload using positional reads; many can be open at once.
+/// Created by [`Reader::open_blob_at`] and friends.
+#[derive(Debug)]
+pub struct BlobReaderAt<'a, R> {
+    inner: &'a R,
+    /// Absolute position of the next byte to read.
+    pos: u64,
+    state: BlobState,
+}
+
+blob_accessors!(BlobReaderAt);
+
+impl<R: ReadAt> Read for BlobReaderAt<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let (inner, pos) = (self.inner, self.pos);
+        let n = self.state.read_with(buf, |b| inner.read_at(b, pos))?;
+        self.pos += n as u64;
+        Ok(n)
     }
 }

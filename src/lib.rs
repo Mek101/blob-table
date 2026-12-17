@@ -30,13 +30,44 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Concurrent reads
+//!
+//! [`Reader`] works with any `Read + Seek` source, so blob streams opened through it
+//! share one cursor and only one can be open at a time. If the source also
+//! implements [`ReadAt`] (positional reads: [`std::fs::File`], `Cursor<Vec<u8>>`,
+//! byte slices, and `&`/`Box`/`Arc` of those), the `_at` methods
+//! ([`Reader::open_blob_at`], [`Reader::read_blob_at`], …) take `&self` and can open
+//! any number of streams at once, from many threads:
+//!
+//! ```
+//! # use std::io::Cursor;
+//! # use blob_tape::{Reader, Writer};
+//! # fn main() -> Result<(), blob_tape::Error> {
+//! # let mut w = Writer::new(Cursor::new(Vec::new()), 3)?;
+//! # for b in [&b"a"[..], b"b", b"c"] { w.add_blob(b)?; }
+//! # let file = Cursor::new(w.finish()?.into_inner());
+//! let reader = Reader::open(file)?; // e.g. a std::fs::File
+//! let reader = &reader;
+//! std::thread::scope(|s| {
+//!     for i in 0..reader.len() {
+//!         s.spawn(move || reader.read_blob_at(i).unwrap());
+//!     }
+//! });
+//! # Ok(())
+//! # }
+//! ```
 
 mod error;
 mod format;
+mod read_at;
 mod reader;
 mod writer;
 
 pub use error::{Error, Result};
 pub use format::{HEADER_LEN, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION};
-pub use reader::{BlobReader, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions};
+pub use read_at::ReadAt;
+pub use reader::{
+    BlobReader, BlobReaderAt, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions,
+};
 pub use writer::Writer;
