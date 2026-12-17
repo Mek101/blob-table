@@ -84,7 +84,6 @@ pub use format::{HEADER_LEN, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION};
 pub use read_at::ReadAt;
 pub use reader::{BlobReader, BlobReaderAt, DEFAULT_BUFFER_SIZE, Reader, ReaderOptions};
 pub use sansio::{
-    BlobTape, BlobTapeParser, BlobVerifier, Checksum, IndexEncoder, PayloadParser, Progress,
-    verify_blob,
+    BlobTape, BlobTapeParser, Checksum, IndexEncoder, PayloadParser, Progress, verify_blob,
 };
 pub use writer::Writer;

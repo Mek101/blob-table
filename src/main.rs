@@ -127,6 +127,7 @@ fn select_blobs(requested: &[usize], count: usize) -> CliResult<Vec<usize>> {
     if let Some(&bad) = requested.iter().find(|&&i| i >= count) {
         return Err(format!("blob {bad} out of range ({count} blobs in file)").into());
     }
+
     Ok(if requested.is_empty() {
         (0..count).collect()
     } else {

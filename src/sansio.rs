@@ -42,7 +42,7 @@
 //! // For chunked checks, get a verifier instead.
 //! let mut verifier = blob_tape.verifier(0)?;
 //! for chunk in payload.chunks(2) {
-//!     verifier.update(chunk)?;
+//!     verifier.feed(chunk)?;
 //! }
 //! verifier.finish()?;
 //! # Ok(())
@@ -297,16 +297,16 @@ impl BlobTape {
     }
 
     /// Starts a chunked checksum check of blob `index`'s payload.
-    pub fn verifier(&self, index: usize) -> Result<BlobVerifier> {
+    pub fn verifier(&self, index: usize) -> Result<PayloadParser> {
         let rec = self.record(index)?;
-        Ok(BlobVerifier::new(index, rec))
+        Ok(PayloadParser::new(index, rec, true))
     }
 
     /// Checks blob `index`'s whole payload in one call.
     pub fn verify_blob(&self, index: usize, data: &[u8]) -> Result<()> {
-        let mut verifier = self.verifier(index)?;
-        verifier.update(data)?;
-        verifier.finish()
+        let mut reader = self.verifier(index)?;
+        reader.feed(data)?;
+        reader.finish()
     }
 }
 
@@ -331,67 +331,13 @@ impl Checksum {
     }
 }
 
-/// Checks a blob's payload against its index record, fed in chunks.
-#[derive(Debug, Clone)]
-pub struct BlobVerifier {
-    index: usize,
-    expected: u32,
-    remaining: u32,
-    crc: Checksum,
-}
-
-impl BlobVerifier {
-    /// Starts checking blob `index`, described by `rec`.
-    pub fn new(index: usize, rec: &RecordInfo) -> Self {
-        BlobVerifier {
-            index,
-            expected: rec.checksum,
-            remaining: rec.length,
-            crc: Checksum::new(),
-        }
-    }
-
-    /// Adds the next chunk of payload. Fails with [`Error::PayloadOverrun`] if it
-    /// goes past the record's length (and then ignores the chunk).
-    pub fn update(&mut self, data: &[u8]) -> Result<()> {
-        if data.len() > self.remaining as usize {
-            return Err(Error::PayloadOverrun { index: self.index });
-        }
-        self.crc.update(data);
-        self.remaining -= data.len() as u32;
-        Ok(())
-    }
-
-    /// Payload bytes still expected.
-    pub fn remaining(&self) -> u32 {
-        self.remaining
-    }
-
-    /// Checks the payload: [`Error::Truncated`] if bytes are missing,
-    /// [`Error::PayloadChecksumMismatch`] if the checksum differs.
-    pub fn finish(&self) -> Result<()> {
-        if self.remaining > 0 {
-            return Err(Error::Truncated);
-        }
-        let actual = self.crc.value();
-        if actual != self.expected {
-            return Err(Error::PayloadChecksumMismatch {
-                index: self.index,
-                expected: self.expected,
-                actual,
-            });
-        }
-        Ok(())
-    }
-}
-
 /// Checks a whole payload of blob `index` against its record in one call.
 ///
 /// Prefer [`BlobTape::verify_blob`] when you already have a [`BlobTape`].
 pub fn verify_blob(index: usize, rec: &RecordInfo, data: &[u8]) -> Result<()> {
-    let mut verifier = BlobVerifier::new(index, rec);
-    verifier.update(data)?;
-    verifier.finish()
+    let mut reader = PayloadParser::new(index, rec, true);
+    reader.feed(data)?;
+    reader.finish()
 }
 
 /// IO-free progress and checksum state for one blob's payload, fed in chunks.
@@ -400,7 +346,8 @@ pub struct PayloadParser {
     index: usize,
     length: u32,
     remaining: u32,
-    verifier: Option<BlobVerifier>,
+    expected: Option<u32>,
+    crc: Checksum,
 }
 
 impl PayloadParser {
@@ -410,7 +357,8 @@ impl PayloadParser {
             index,
             length: rec.length,
             remaining: rec.length,
-            verifier: verify.then(|| BlobVerifier::new(index, rec)),
+            expected: verify.then_some(rec.checksum),
+            crc: Checksum::new(),
         }
     }
 
@@ -443,8 +391,8 @@ impl PayloadParser {
         if data.len() > self.remaining as usize {
             return Err(Error::PayloadOverrun { index: self.index });
         }
-        if let Some(verifier) = self.verifier.as_mut() {
-            verifier.update(data)?;
+        if self.expected.is_some() {
+            self.crc.update(data);
         }
         self.remaining -= data.len() as u32;
         if self.remaining == 0 {
@@ -464,10 +412,17 @@ impl PayloadParser {
     }
 
     fn verify(&mut self) -> Result<()> {
-        if let Some(verifier) = self.verifier.as_ref() {
-            verifier.finish()?;
+        if let Some(expected) = self.expected {
+            let actual = self.crc.value();
+            if actual != expected {
+                return Err(Error::PayloadChecksumMismatch {
+                    index: self.index,
+                    expected,
+                    actual,
+                });
+            }
+            self.expected = None;
         }
-        self.verifier = None;
         Ok(())
     }
 }
