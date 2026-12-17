@@ -394,6 +394,84 @@ pub fn verify_blob(index: usize, rec: &RecordInfo, data: &[u8]) -> Result<()> {
     verifier.finish()
 }
 
+/// IO-free progress and checksum state for one blob's payload, fed in chunks.
+#[derive(Debug, Clone)]
+pub struct PayloadParser {
+    index: usize,
+    length: u32,
+    remaining: u32,
+    verifier: Option<BlobVerifier>,
+}
+
+impl PayloadParser {
+    /// Starts reading blob `index`, verifying its checksum only if `verify` is true.
+    pub(crate) fn new(index: usize, rec: &RecordInfo, verify: bool) -> Self {
+        PayloadParser {
+            index,
+            length: rec.length,
+            remaining: rec.length,
+            verifier: verify.then(|| BlobVerifier::new(index, rec)),
+        }
+    }
+
+    /// Index of the blob in the file.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Total payload length.
+    pub fn len(&self) -> u64 {
+        u64::from(self.length)
+    }
+
+    /// Whether the payload is empty.
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// Payload bytes still expected.
+    pub fn remaining(&self) -> u64 {
+        u64::from(self.remaining)
+    }
+
+    /// Adds the next chunk of payload. Fails with [`Error::PayloadOverrun`] if it
+    /// goes past the record's length; verifies the checksum on the final byte.
+    pub fn feed(&mut self, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if data.len() > self.remaining as usize {
+            return Err(Error::PayloadOverrun { index: self.index });
+        }
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.update(data)?;
+        }
+        self.remaining -= data.len() as u32;
+        if self.remaining == 0 {
+            self.verify()?;
+        }
+        Ok(())
+    }
+
+    /// Checks the payload: [`Error::Truncated`] if bytes are missing, otherwise
+    /// verifies the checksum if it is still pending. Calling it again after
+    /// success is a no-op.
+    pub fn finish(&mut self) -> Result<()> {
+        if self.remaining > 0 {
+            return Err(Error::Truncated);
+        }
+        self.verify()
+    }
+
+    fn verify(&mut self) -> Result<()> {
+        if let Some(verifier) = self.verifier.as_ref() {
+            verifier.finish()?;
+        }
+        self.verifier = None;
+        Ok(())
+    }
+}
+
 /// Builds the header and index for a file with a known number of blobs.
 ///
 /// Payloads go right after the index, in the order they are pushed: the first at

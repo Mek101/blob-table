@@ -3,7 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use crate::error::{Error, Result};
 use crate::format::{HEADER_LEN, RecordInfo};
 use crate::read_at::ReadAt;
-use crate::sansio::{BlobTape, BlobTapeParser, BlobVerifier, Progress};
+use crate::sansio::{BlobTape, BlobTapeParser, PayloadParser, Progress};
 
 /// Default size of the rolling buffer used while opening a file.
 pub const DEFAULT_BUFFER_SIZE: usize = 8 * 1024;
@@ -123,17 +123,19 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Opens a stream over blob `index`, verifying its checksum only if `verify` is true.
     pub fn open_blob_with(&mut self, index: usize, verify: bool) -> Result<BlobReader<'_, R>> {
-        let (offset, state) = locate(&self.tape, self.base, index, verify)?;
+        let (offset, reader) = locate(&self.tape, self.base, index, verify)?;
         self.inner.seek(SeekFrom::Start(offset))?;
         Ok(BlobReader {
             inner: &mut self.inner,
-            state,
+            parser: reader,
         })
     }
 
     /// Reads blob `index` fully into memory, verifying its checksum.
     pub fn read_blob(&mut self, index: usize) -> Result<Vec<u8>> {
-        read_all(self.open_blob(index)?)
+        let blob = self.open_blob(index)?;
+        let len = blob.len();
+        read_all(blob, len)
     }
 }
 
@@ -194,28 +196,30 @@ impl<R: ReadAt> Reader<R> {
     /// Opens a positional stream over blob `index`, verifying its checksum only if
     /// `verify` is true.
     pub fn open_blob_at_with(&self, index: usize, verify: bool) -> Result<BlobReaderAt<'_, R>> {
-        let (pos, state) = locate(&self.tape, self.base, index, verify)?;
+        let (pos, reader) = locate(&self.tape, self.base, index, verify)?;
         Ok(BlobReaderAt {
             inner: &self.inner,
             pos,
-            state,
+            parser: reader,
         })
     }
 
     /// Reads blob `index` fully into memory with positional reads, verifying its checksum.
     pub fn read_blob_at(&self, index: usize) -> Result<Vec<u8>> {
-        read_all(self.open_blob_at(index)?)
+        let blob = self.open_blob_at(index)?;
+        let len = blob.len();
+        read_all(blob, len)
     }
 }
 
-/// Looks up a record, returning its absolute offset and a fresh stream state.
-fn locate(tape: &BlobTape, base: u64, index: usize, verify: bool) -> Result<(u64, BlobState)> {
+/// Looks up a record, returning its absolute offset and a fresh payload reader.
+fn locate(tape: &BlobTape, base: u64, index: usize, verify: bool) -> Result<(u64, PayloadParser)> {
     let rec = tape.record(index)?;
-    Ok((base + rec.offset, BlobState::new(index, rec, verify)))
+    Ok((base + rec.offset, PayloadParser::new(index, rec, verify)))
 }
 
-fn read_all<B: Read + BlobStream>(mut blob: B) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(blob.state().length as usize);
+fn read_all<B: Read>(mut blob: B, len: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len as usize);
     blob.read_to_end(&mut out).map_err(unwrap_io)?;
     Ok(out)
 }
@@ -229,104 +233,27 @@ fn unwrap_io(e: io::Error) -> Error {
     }
 }
 
-/// Progress and checksum state of one blob stream, shared by both stream types.
-#[derive(Debug)]
-struct BlobState {
-    index: usize,
-    length: u32,
-    remaining: u32,
-    /// `None` when verification is disabled or already passed.
-    verifier: Option<BlobVerifier>,
-}
-
-impl BlobState {
-    fn new(index: usize, rec: &RecordInfo, verify: bool) -> Self {
-        BlobState {
-            index,
-            length: rec.length,
-            remaining: rec.length,
-            verifier: verify.then(|| BlobVerifier::new(index, rec)),
-        }
-    }
-
-    /// Called at end of blob: verifies the checksum if still pending. A failure
-    /// keeps the verifier, so every later read reports it too.
-    fn verify(&mut self) -> io::Result<()> {
-        if let Some(verifier) = &self.verifier {
-            verifier.finish()?;
-            self.verifier = None;
-        }
-        Ok(())
-    }
-
-    /// Accounts for `data` just read from the source.
-    fn consume(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.is_empty() {
-            return Err(Error::Truncated.into());
-        }
-        if let Some(verifier) = self.verifier.as_mut() {
-            // Reads are capped to `remaining`, so this cannot overrun.
-            verifier.update(data)?;
-        }
-        self.remaining -= data.len() as u32;
-        if self.remaining == 0 {
-            // Fail on the final chunk so callers using read_exact also see the mismatch.
-            self.verify()?;
-        }
-        Ok(data.len())
-    }
-
-    /// Shared `Read::read` skeleton; `io` performs the actual read into the given buffer.
-    fn read_with(
-        &mut self,
-        buf: &mut [u8],
-        io: impl FnOnce(&mut [u8]) -> io::Result<usize>,
-    ) -> io::Result<usize> {
-        if self.remaining == 0 {
-            self.verify()?;
-            return Ok(0);
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let want = buf.len().min(self.remaining as usize);
-        let got = io(&mut buf[..want])?;
-        self.consume(&buf[..got])
-    }
-}
-
-/// Access to the shared state, so accessors and helpers work for both stream types.
-trait BlobStream {
-    fn state(&self) -> &BlobState;
-}
-
-macro_rules! blob_accessors {
+macro_rules! payload_accessors {
     ($ty:ident) => {
-        impl<R> BlobStream for $ty<'_, R> {
-            fn state(&self) -> &BlobState {
-                &self.state
-            }
-        }
-
         impl<R> $ty<'_, R> {
             /// Total payload length.
             pub fn len(&self) -> u64 {
-                u64::from(self.state.length)
+                self.parser.len()
             }
 
             /// Whether the payload is empty.
             pub fn is_empty(&self) -> bool {
-                self.state.length == 0
+                self.parser.is_empty()
             }
 
             /// Bytes not yet read.
             pub fn remaining(&self) -> u64 {
-                u64::from(self.state.remaining)
+                self.parser.remaining()
             }
 
             /// Index of the blob in the file.
             pub fn index(&self) -> usize {
-                self.state.index
+                self.parser.index()
             }
         }
     };
@@ -337,15 +264,28 @@ macro_rules! blob_accessors {
 #[derive(Debug)]
 pub struct BlobReader<'a, R> {
     inner: &'a mut R,
-    state: BlobState,
+    parser: PayloadParser,
 }
 
-blob_accessors!(BlobReader);
+payload_accessors!(BlobReader);
 
 impl<R: Read> Read for BlobReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let inner = &mut *self.inner;
-        self.state.read_with(buf, |b| inner.read(b))
+        if self.parser.remaining() == 0 {
+            self.parser.finish()?;
+            return Ok(0);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        let want = buf.len().min(self.parser.remaining() as usize);
+        let got = self.inner.read(&mut buf[..want])?;
+        if got == 0 {
+            self.parser.finish()?;
+        }
+        self.parser.feed(&buf[..got])?;
+        Ok(got)
     }
 }
 
@@ -356,16 +296,27 @@ pub struct BlobReaderAt<'a, R> {
     inner: &'a R,
     /// Absolute position of the next byte to read.
     pos: u64,
-    state: BlobState,
+    parser: PayloadParser,
 }
 
-blob_accessors!(BlobReaderAt);
+payload_accessors!(BlobReaderAt);
 
 impl<R: ReadAt> Read for BlobReaderAt<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let (inner, pos) = (self.inner, self.pos);
-        let n = self.state.read_with(buf, |b| inner.read_at(b, pos))?;
-        self.pos += n as u64;
-        Ok(n)
+        if self.parser.remaining() == 0 {
+            self.parser.finish()?;
+            return Ok(0);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf.len().min(self.parser.remaining() as usize);
+        let got = self.inner.read_at(&mut buf[..want], self.pos)?;
+        if got == 0 {
+            self.parser.finish()?;
+        }
+        self.parser.feed(&buf[..got])?;
+        self.pos += got as u64;
+        Ok(got)
     }
 }

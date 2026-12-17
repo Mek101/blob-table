@@ -2,7 +2,8 @@ use std::io::Cursor;
 use std::ops::Range;
 
 use blob_tape::sansio::{
-    BlobTape, BlobTapeParser, BlobVerifier, Checksum, IndexEncoder, Progress, verify_blob,
+    BlobTape, BlobTapeParser, BlobVerifier, Checksum, IndexEncoder, PayloadParser, Progress,
+    verify_blob,
 };
 use blob_tape::{Error, HEADER_LEN, INDEX_RECORD_LEN, Reader, Result, Writer};
 
@@ -246,6 +247,52 @@ fn verifier_errors() {
         tape.verify_blob(1, b"x"),
         Err(Error::NoSuchRecord { index: 1, count: 1 })
     ));
+}
+
+#[test]
+fn payload_reader_feeds_and_verifies() {
+    let file = build_with_writer(&[b"abcdef".to_vec()]);
+    let tape = complete(&file);
+    let rec = tape.record(0).unwrap();
+
+    // Chunked feed, checksum verified on the final byte.
+    let mut r = PayloadParser::new(0, rec, true);
+    assert_eq!(r.index(), 0);
+    assert_eq!(r.len(), 6);
+    assert_eq!(r.remaining(), 6);
+    assert!(!r.is_empty());
+    r.feed(b"ab").unwrap();
+    r.feed(b"cd").unwrap();
+    assert_eq!(r.remaining(), 2);
+    r.feed(b"ef").unwrap();
+    assert_eq!(r.remaining(), 0);
+    r.finish().unwrap(); // no-op after success
+
+    // Corrupted payload is caught on the final byte.
+    let mut r = PayloadParser::new(0, rec, true);
+    assert!(matches!(
+        r.feed(b"abcdeX"),
+        Err(Error::PayloadChecksumMismatch { index: 0, .. })
+    ));
+
+    // Overrun is rejected.
+    let mut r = PayloadParser::new(0, rec, true);
+    r.feed(b"abc").unwrap();
+    assert!(matches!(
+        r.feed(b"defg"),
+        Err(Error::PayloadOverrun { index: 0 })
+    ));
+
+    // Truncation is caught by finish.
+    let mut r = PayloadParser::new(0, rec, true);
+    r.feed(b"abc").unwrap();
+    assert!(matches!(r.finish(), Err(Error::Truncated)));
+
+    // Unchecked mode still tracks length and never verifies.
+    let mut r = PayloadParser::new(0, rec, false);
+    r.feed(b"abcdeX").unwrap();
+    assert_eq!(r.remaining(), 0);
+    r.finish().unwrap();
 }
 
 #[test]
