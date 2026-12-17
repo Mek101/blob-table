@@ -1,0 +1,21 @@
+Blob Tape format - .bt
+
+header {
+	magic-number				// byte[4] = "BiTa"
+	version						// u16
+	reserved					// u16 padding = 0
+	record-count				// u32, number of index and payload records
+	header-index-checksum		// CRC32C, verifies the header and index
+}
+index {
+	index-record[record-count] {
+		payload-offset		// u64
+		payload-length		// u32
+		payload-checksum	// CRC32C
+	}
+}
+body {
+	payload-record[record-count] {
+		raw-payload		// Blob
+	}
+}

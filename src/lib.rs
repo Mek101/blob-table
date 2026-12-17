@@ -1,0 +1,42 @@
+//! Reader and writer for the Blob Tape (`.bt`) file format.
+//!
+//! A `.bt` file is a 16-byte header, an index of 16-byte records, then the raw
+//! payloads. All integers are little-endian; checksums are CRC32C. See
+//! `docs/format.txt` for the layout.
+//!
+//! Opening a file reads the header and (for indexes that fit the prefetch size,
+//! 64 KiB by default) the whole index in a single I/O call.
+//!
+//! ```
+//! use std::io::{Cursor, Read};
+//! use blob_tape::{Reader, Writer};
+//!
+//! # fn main() -> Result<(), blob_tape::Error> {
+//! let mut w = Writer::new(Cursor::new(Vec::new()), 2)?;
+//! w.add_blob(b"hello")?;
+//! w.add_blob_from(&b"world"[..])?;
+//! let file = w.finish()?.into_inner();
+//!
+//! let mut r = Reader::open(Cursor::new(file))?;
+//! assert_eq!(r.records().len(), 2);
+//!
+//! let mut s = String::new();
+//! r.open_blob(0)?.read_to_string(&mut s)?;          // checksum verified
+//! assert_eq!(s, "hello");
+//!
+//! let mut raw = Vec::new();
+//! r.open_blob_unchecked(1)?.read_to_end(&mut raw)?; // checksum skipped
+//! assert_eq!(raw, b"world");
+//! # Ok(())
+//! # }
+//! ```
+
+mod error;
+mod format;
+mod reader;
+mod writer;
+
+pub use error::{Error, Result};
+pub use format::{HEADER_LEN, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION};
+pub use reader::{BlobReader, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions};
+pub use writer::Writer;
