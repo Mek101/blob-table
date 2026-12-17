@@ -30,6 +30,8 @@ pub enum Error {
     RecordCountMismatch { expected: u32, written: u32 },
     /// A payload exceeds the maximum length of `u32::MAX` bytes.
     PayloadTooLarge,
+    /// More payload bytes were supplied than the index record's length.
+    PayloadOverrun { index: usize },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -62,6 +64,9 @@ impl fmt::Display for Error {
                 write!(f, "expected {expected} records, {written} were written")
             }
             Error::PayloadTooLarge => f.write_str("payload larger than u32::MAX bytes"),
+            Error::PayloadOverrun { index } => {
+                write!(f, "payload {index} is longer than its index record says")
+            }
         }
     }
 }

@@ -59,11 +59,21 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Sans-IO use
+//!
+//! [`Reader`] and [`Writer`] use `std::io`. The format logic underneath them is
+//! available on its own in the [`sansio`] module, which works on byte slices
+//! only: parse the index from whatever bytes you fetched ([`sansio::Index::parse`]
+//! says how many more it needs), check payloads with [`sansio::BlobVerifier`], and
+//! build the index with [`sansio::IndexEncoder`]. Use it with async IO, `mmap`,
+//! HTTP range requests or any other transport.
 
 mod error;
 mod format;
 mod read_at;
 mod reader;
+pub mod sansio;
 mod writer;
 
 pub use error::{Error, Result};

@@ -1,9 +1,7 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use crate::error::{Error, Result};
-use crate::format::{
-    HEADER_LEN, Header, INDEX_RECORD_LEN, RecordInfo, VERSION, header_index_checksum,
-};
+use crate::sansio::{Checksum, IndexEncoder};
 
 const COPY_BUF_LEN: usize = 64 * 1024;
 
@@ -14,14 +12,13 @@ const COPY_BUF_LEN: usize = 64 * 1024;
 /// [`Writer::finish`] seeks back to fill in the header and index.
 ///
 /// If any method returns an error, the writer must be discarded: later calls fail.
+///
+/// For sinks that can't seek, see [`IndexEncoder`].
 #[derive(Debug)]
 pub struct Writer<W: Write + Seek> {
     inner: W,
     base: u64,
-    /// Current write position, relative to `base`.
-    pos: u64,
-    record_count: u32,
-    records: Vec<RecordInfo>,
+    encoder: IndexEncoder,
     poisoned: bool,
 }
 
@@ -29,21 +26,19 @@ impl<W: Write + Seek> Writer<W> {
     /// Starts a `.bt` file holding exactly `record_count` blobs at the sink's current position.
     pub fn new(mut dst: W, record_count: u32) -> Result<Self> {
         let base = dst.stream_position()?;
-        let reserved = HEADER_LEN as u64 + u64::from(record_count) * INDEX_RECORD_LEN as u64;
-        io::copy(&mut io::repeat(0).take(reserved), &mut dst)?;
+        let encoder = IndexEncoder::new(record_count);
+        io::copy(&mut io::repeat(0).take(encoder.data_start()), &mut dst)?;
         Ok(Writer {
             inner: dst,
             base,
-            pos: reserved,
-            record_count,
-            records: Vec::with_capacity(record_count as usize),
+            encoder,
             poisoned: false,
         })
     }
 
     /// Number of blobs added so far.
     pub fn written(&self) -> u32 {
-        self.records.len() as u32
+        self.encoder.written()
     }
 
     /// Appends a blob from memory.
@@ -54,8 +49,7 @@ impl<W: Write + Seek> Writer<W> {
             self.poisoned = true;
             return Err(e.into());
         }
-        self.push_record(length, crc32c::crc32c(data));
-        Ok(())
+        self.record(length, crc32c::crc32c(data))
     }
 
     /// Appends a blob streamed from `src`, returning its length.
@@ -63,7 +57,7 @@ impl<W: Write + Seek> Writer<W> {
         self.check_can_add()?;
         let mut buf = vec![0u8; COPY_BUF_LEN];
         let mut length: u64 = 0;
-        let mut crc = 0u32;
+        let mut crc = Checksum::new();
         let result = loop {
             let n = match src.read(&mut buf) {
                 Ok(0) => break Ok(()),
@@ -78,44 +72,24 @@ impl<W: Write + Seek> Writer<W> {
             if let Err(e) = self.inner.write_all(&buf[..n]) {
                 break Err(e.into());
             }
-            crc = crc32c::crc32c_append(crc, &buf[..n]);
+            crc.update(&buf[..n]);
         };
         if let Err(e) = result {
             self.poisoned = true;
             return Err(e);
         }
-        self.push_record(length as u32, crc);
+        self.record(length as u32, crc.value())?;
         Ok(length)
     }
 
     /// Writes the header and index and returns the sink, positioned after the last payload.
     pub fn finish(mut self) -> Result<W> {
         self.check_not_poisoned()?;
-        let written = self.written();
-        if written != self.record_count {
-            return Err(Error::RecordCountMismatch {
-                expected: self.record_count,
-                written,
-            });
-        }
-
-        let mut buf = Vec::with_capacity(HEADER_LEN + self.records.len() * INDEX_RECORD_LEN);
-        buf.resize(HEADER_LEN, 0);
-        for rec in &self.records {
-            buf.extend_from_slice(&rec.encode());
-        }
-        let mut header = Header {
-            version: VERSION,
-            record_count: self.record_count,
-            checksum: 0,
-        };
-        let (header_bytes, index_bytes) = buf.split_at_mut(HEADER_LEN);
-        header.checksum = header_index_checksum(&header.encode(), index_bytes);
-        header_bytes.copy_from_slice(&header.encode());
-
+        let header_and_index = self.encoder.finish()?;
         self.inner.seek(SeekFrom::Start(self.base))?;
-        self.inner.write_all(&buf)?;
-        self.inner.seek(SeekFrom::Start(self.base + self.pos))?;
+        self.inner.write_all(&header_and_index)?;
+        self.inner
+            .seek(SeekFrom::Start(self.base + self.encoder.next_offset()))?;
         self.inner.flush()?;
         Ok(self.inner)
     }
@@ -130,23 +104,24 @@ impl<W: Write + Seek> Writer<W> {
         }
     }
 
+    /// Checked before writing a payload, so a rejected blob writes nothing.
     fn check_can_add(&self) -> Result<()> {
         self.check_not_poisoned()?;
-        if self.written() >= self.record_count {
+        if self.written() >= self.encoder.record_count() {
             return Err(Error::RecordCountMismatch {
-                expected: self.record_count,
+                expected: self.encoder.record_count(),
                 written: self.written() + 1,
             });
         }
         Ok(())
     }
 
-    fn push_record(&mut self, length: u32, checksum: u32) {
-        self.records.push(RecordInfo {
-            offset: self.pos,
-            length,
-            checksum,
-        });
-        self.pos += u64::from(length);
+    /// Adds the index record for a payload that has just been written.
+    fn record(&mut self, length: u32, checksum: u32) -> Result<()> {
+        if let Err(e) = self.encoder.push(length, checksum) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
     }
 }

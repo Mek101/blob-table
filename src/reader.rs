@@ -1,10 +1,9 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::error::{Error, Result};
-use crate::format::{
-    HEADER_LEN, Header, INDEX_RECORD_LEN, MAGIC, RecordInfo, header_index_checksum,
-};
+use crate::format::{HEADER_LEN, RecordInfo};
 use crate::read_at::ReadAt;
+use crate::sansio::{BlobVerifier, Index, Parse};
 
 /// Default number of bytes read speculatively when opening a file.
 pub const DEFAULT_PREFETCH_SIZE: usize = 8 * 1024;
@@ -34,8 +33,7 @@ impl Default for ReaderOptions {
 pub struct Reader<R> {
     inner: R,
     base: u64,
-    version: u16,
-    records: Vec<RecordInfo>,
+    index: Index,
 }
 
 impl<R: Read + Seek> Reader<R> {
@@ -48,48 +46,24 @@ impl<R: Read + Seek> Reader<R> {
     pub fn open_with(mut src: R, opts: ReaderOptions) -> Result<Self> {
         let base = src.stream_position()?;
 
-        // Speculative read: header plus as much of the index as fits.
+        // Speculative read: header plus as much of the index as fits. Parsing after
+        // each read stops as soon as the whole index is held, without an extra EOF probe.
         let mut buf = vec![0u8; opts.prefetch_size.max(HEADER_LEN)];
         let mut filled = 0usize;
-        let mut needed: Option<u64> = None;
-        loop {
-            // Stop as soon as we hold everything we need, without an extra EOF probe.
-            if let Some(n) = needed
-                && filled as u64 >= n
-            {
-                break;
-            }
-            if filled == buf.len() {
-                break;
-            }
-            let got = match src.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
+        let index = loop {
+            let needed = match Index::parse(&buf[..filled])? {
+                Parse::Complete(index) => break index,
+                Parse::Incomplete { needed } => needed,
             };
-            filled += got;
-            if needed.is_none() && filled >= HEADER_LEN {
-                let header = Header::decode(buf[..HEADER_LEN].try_into().unwrap())?;
-                needed = Some(index_end(header.record_count));
-            }
-        }
-        if filled < HEADER_LEN {
-            // Prefer "not a .bt file" over "truncated" for short unrelated files.
-            let magic_len = filled.min(MAGIC.len());
-            if buf[..magic_len] != MAGIC[..magic_len] {
-                return Err(Error::BadMagic);
-            }
-            return Err(Error::Truncated);
-        }
-
-        let header = Header::decode(buf[..HEADER_LEN].try_into().unwrap())?;
-        let needed = index_end(header.record_count);
-
-        if (filled as u64) < needed {
             if filled < buf.len() {
-                // The source hit EOF before the index ended.
-                return Err(Error::Truncated);
+                match src.read(&mut buf[filled..]) {
+                    // The source hit EOF before the index ended.
+                    Ok(0) => return Err(Error::Truncated),
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.into()),
+                }
+                continue;
             }
             // Index larger than the prefetch: make sure the source can actually hold it
             // before allocating (guards against corrupt huge record counts).
@@ -103,45 +77,22 @@ impl<R: Read + Seek> Reader<R> {
             buf.resize(needed, 0);
             src.read_exact(&mut buf[filled..])?;
             filled = needed;
-        }
-        let needed = needed as usize;
-        debug_assert!(filled >= needed);
+        };
 
-        let header_bytes: &[u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().unwrap();
-        let index_bytes = &buf[HEADER_LEN..needed];
-        let actual = header_index_checksum(header_bytes, index_bytes);
-        if actual != header.checksum {
-            return Err(Error::HeaderChecksumMismatch {
-                expected: header.checksum,
-                actual,
-            });
+        // Offsets are relative to `base`; make sure the absolute ones don't overflow.
+        for (i, rec) in index.records().iter().enumerate() {
+            if base
+                .checked_add(rec.offset + u64::from(rec.length))
+                .is_none()
+            {
+                return Err(Error::InvalidRecord { index: i });
+            }
         }
-
-        let records = index_bytes
-            .as_chunks::<INDEX_RECORD_LEN>()
-            .0
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let rec = RecordInfo::decode(chunk);
-                let valid = rec.offset >= needed as u64
-                    && rec.offset.checked_add(u64::from(rec.length)).is_some()
-                    && base
-                        .checked_add(rec.offset + u64::from(rec.length))
-                        .is_some();
-                if valid {
-                    Ok(rec)
-                } else {
-                    Err(Error::InvalidRecord { index })
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
 
         Ok(Reader {
             inner: src,
             base,
-            version: header.version,
-            records,
+            index,
         })
     }
 
@@ -164,7 +115,7 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Opens a stream over blob `index`, verifying its checksum only if `verify` is true.
     pub fn open_blob_with(&mut self, index: usize, verify: bool) -> Result<BlobReader<'_, R>> {
-        let (offset, state) = locate(&self.records, self.base, index, verify)?;
+        let (offset, state) = locate(&self.index, self.base, index, verify)?;
         self.inner.seek(SeekFrom::Start(offset))?;
         Ok(BlobReader {
             inner: &mut self.inner,
@@ -181,22 +132,27 @@ impl<R: Read + Seek> Reader<R> {
 impl<R> Reader<R> {
     /// Format version of the file.
     pub fn version(&self) -> u16 {
-        self.version
+        self.index.version()
     }
 
     /// All blob records in file order.
     pub fn records(&self) -> &[RecordInfo] {
-        &self.records
+        self.index.records()
     }
 
     /// Number of blobs in the file.
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.index.len()
     }
 
     /// Whether the file contains no blobs.
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.index.is_empty()
+    }
+
+    /// The parsed header and index.
+    pub fn index(&self) -> &Index {
+        &self.index
     }
 
     /// Returns a reference to the underlying source.
@@ -230,7 +186,7 @@ impl<R: ReadAt> Reader<R> {
     /// Opens a positional stream over blob `index`, verifying its checksum only if
     /// `verify` is true.
     pub fn open_blob_at_with(&self, index: usize, verify: bool) -> Result<BlobReaderAt<'_, R>> {
-        let (pos, state) = locate(&self.records, self.base, index, verify)?;
+        let (pos, state) = locate(&self.index, self.base, index, verify)?;
         Ok(BlobReaderAt {
             inner: &self.inner,
             pos,
@@ -244,22 +200,9 @@ impl<R: ReadAt> Reader<R> {
     }
 }
 
-/// Byte offset (relative to the file start) where the index ends.
-fn index_end(record_count: u32) -> u64 {
-    HEADER_LEN as u64 + u64::from(record_count) * INDEX_RECORD_LEN as u64
-}
-
 /// Looks up a record, returning its absolute offset and a fresh stream state.
-fn locate(
-    records: &[RecordInfo],
-    base: u64,
-    index: usize,
-    verify: bool,
-) -> Result<(u64, BlobState)> {
-    let rec = records.get(index).ok_or(Error::NoSuchRecord {
-        index,
-        count: records.len(),
-    })?;
+fn locate(idx: &Index, base: u64, index: usize, verify: bool) -> Result<(u64, BlobState)> {
+    let rec = idx.record(index)?;
     Ok((base + rec.offset, BlobState::new(index, rec, verify)))
 }
 
@@ -284,9 +227,8 @@ struct BlobState {
     index: usize,
     length: u32,
     remaining: u32,
-    expected: u32,
-    /// Running CRC; `None` when verification is disabled or already passed.
-    crc: Option<u32>,
+    /// `None` when verification is disabled or already passed.
+    verifier: Option<BlobVerifier>,
 }
 
 impl BlobState {
@@ -295,25 +237,18 @@ impl BlobState {
             index,
             length: rec.length,
             remaining: rec.length,
-            expected: rec.checksum,
-            crc: verify.then_some(0),
+            verifier: verify.then(|| BlobVerifier::new(index, rec)),
         }
     }
 
-    /// Called at end of blob: verifies the checksum if still pending.
+    /// Called at end of blob: verifies the checksum if still pending. A failure
+    /// keeps the verifier, so every later read reports it too.
     fn verify(&mut self) -> io::Result<()> {
-        match self.crc {
-            Some(actual) if actual != self.expected => Err(Error::PayloadChecksumMismatch {
-                index: self.index,
-                expected: self.expected,
-                actual,
-            }
-            .into()),
-            _ => {
-                self.crc = None;
-                Ok(())
-            }
+        if let Some(verifier) = &self.verifier {
+            verifier.finish()?;
+            self.verifier = None;
         }
+        Ok(())
     }
 
     /// Accounts for `data` just read from the source.
@@ -321,8 +256,9 @@ impl BlobState {
         if data.is_empty() {
             return Err(Error::Truncated.into());
         }
-        if let Some(crc) = self.crc.as_mut() {
-            *crc = crc32c::crc32c_append(*crc, data);
+        if let Some(verifier) = self.verifier.as_mut() {
+            // Reads are capped to `remaining`, so this cannot overrun.
+            verifier.update(data)?;
         }
         self.remaining -= data.len() as u32;
         if self.remaining == 0 {
