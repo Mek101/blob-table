@@ -1,21 +1,32 @@
-Blob Tape format - .bt
+Blob Table format - .bt
 
 header {
-	magic-number				// byte[4] = "BiTa"
-	version						// u16
-	reserved					// u16 padding = 0
+	magic-number				// byte[4] = "BlTa"
+	version						// u16 = 1
+	reserved					// u16 = 0, padding, non-0 is rejected by readers
 	record-count				// u32, number of index and payload records
-	header-index-checksum		// CRC32C, verifies the header and index
+	header-index-checksum		// u32, CRC32C, covers the header [0, 12) and index [16, 16 + 16 × record-count)
 }
 index {
 	index-record[record-count] {
-		payload-offset		// u64
-		payload-length		// u32
-		payload-checksum	// CRC32C
+		payload-offset		// u64, from the start of file
+		payload-length		// u32, 0 allowed, max 4 GiB − 1
+		payload-checksum	// u32, CRC32C of payload bytes
 	}
 }
 body {
-	payload-record[record-count] {
-		raw-payload		// Blob
-	}
+	// Payloads referenced by the index records.
 }
+
+The key words MUST, SHOULD and MAY are to be interpreted as described in RFC 2119.
+
+All integers are little-endian.
+CRC32C: CRC32 Castagnoli, reflected, init 0xFFFFFFFF, xorout 0xFFFFFFFF; CRC32C("123456789") = 0xE3069283.
+The header is 16 bytes and the index starts at offset 16.
+Readers MUST reject files whose magic-number is not "BlTa".
+Readers MUST reject unknown versions.
+Readers MUST reject a non-zero reserved field.
+Readers MUST ensure 16 + 16 × record-count ≤ file size (at least u64 arithmetic).
+Payloads may appear in any order and overlap, gaps and trailing bytes are permitted.  Readers MUST ensure that they fall entirely between the end of the index and the end of the file.
+Readers SHOULD verify the header-index-checksum.
+Readers MAY verify the payload-checksum(s).
