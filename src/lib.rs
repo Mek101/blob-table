@@ -23,11 +23,11 @@
 //! assert_eq!(r.records().len(), 2);
 //!
 //! let mut s = String::new();
-//! r.open_blob(0)?.read_to_string(&mut s)?;          // checksum verified
+//! r.open_blob(0, true)?.read_to_string(&mut s)?;          // checksum verified
 //! assert_eq!(s, "hello");
 //!
 //! let mut raw = Vec::new();
-//! r.open_blob_unchecked(1)?.read_to_end(&mut raw)?; // checksum skipped
+//! r.open_blob(1, false)?.read_to_end(&mut raw)?; // checksum skipped
 //! assert_eq!(raw, b"world");
 //! # Ok(())
 //! # }
@@ -53,7 +53,7 @@
 //! let reader = &reader;
 //! std::thread::scope(|s| {
 //!     for i in 0..reader.len() {
-//!         s.spawn(move || reader.read_blob_at(i).unwrap());
+//!         s.spawn(move || reader.read_blob_at(i, true).unwrap());
 //!     }
 //! });
 //! # Ok(())

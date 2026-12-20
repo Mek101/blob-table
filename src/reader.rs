@@ -145,7 +145,7 @@ impl<R: Read + Seek> Reader<R> {
         })
     }
 
-    /// Opens a stream over blob `index`, verifying its checksum.
+    /// Opens a stream over blob `index`, verifying its checksum only if `verify` is true.
     ///
     /// The checksum is checked when the last byte is read; a mismatch makes that
     /// read fail with [`io::ErrorKind::InvalidData`] wrapping
@@ -153,17 +153,7 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Only one such stream can be open at a time; see [`Reader::open_blob_at`] for
     /// concurrent access.
-    pub fn open_blob(&mut self, index: usize) -> Result<BlobReader<'_, R>> {
-        self.open_blob_with(index, true)
-    }
-
-    /// Opens a stream over blob `index` without verifying its checksum.
-    pub fn open_blob_unchecked(&mut self, index: usize) -> Result<BlobReader<'_, R>> {
-        self.open_blob_with(index, false)
-    }
-
-    /// Opens a stream over blob `index`, verifying its checksum only if `verify` is true.
-    pub fn open_blob_with(&mut self, index: usize, verify: bool) -> Result<BlobReader<'_, R>> {
+    pub fn open_blob(&mut self, index: usize, verify: bool) -> Result<BlobReader<'_, R>> {
         let (offset, state) = locate(&self.records, self.base, index, verify)?;
         self.inner.seek(SeekFrom::Start(offset))?;
         Ok(BlobReader {
@@ -172,9 +162,9 @@ impl<R: Read + Seek> Reader<R> {
         })
     }
 
-    /// Reads blob `index` fully into memory, verifying its checksum.
-    pub fn read_blob(&mut self, index: usize) -> Result<Vec<u8>> {
-        read_all(self.open_blob(index)?)
+    /// Reads blob `index` fully into memory, verifying its checksum only if `verify` is true.
+    pub fn read_blob(&mut self, index: usize, verify: bool) -> Result<Vec<u8>> {
+        read_all(self.open_blob(index, verify)?)
     }
 }
 
@@ -216,20 +206,9 @@ impl<R> Reader<R> {
 /// once, and since `&Reader<R>` is `Send` when `R: Sync`, they can be used from many
 /// threads. They never touch the source's cursor.
 impl<R: ReadAt> Reader<R> {
-    /// Opens a positional stream over blob `index`, verifying its checksum
-    /// (checked as in [`Reader::open_blob`]).
-    pub fn open_blob_at(&self, index: usize) -> Result<BlobReaderAt<'_, R>> {
-        self.open_blob_at_with(index, true)
-    }
-
-    /// Opens a positional stream over blob `index` without verifying its checksum.
-    pub fn open_blob_at_unchecked(&self, index: usize) -> Result<BlobReaderAt<'_, R>> {
-        self.open_blob_at_with(index, false)
-    }
-
     /// Opens a positional stream over blob `index`, verifying its checksum only if
-    /// `verify` is true.
-    pub fn open_blob_at_with(&self, index: usize, verify: bool) -> Result<BlobReaderAt<'_, R>> {
+    /// `verify` is true (checked as in [`Reader::open_blob`]).
+    pub fn open_blob_at(&self, index: usize, verify: bool) -> Result<BlobReaderAt<'_, R>> {
         let (pos, state) = locate(&self.records, self.base, index, verify)?;
         Ok(BlobReaderAt {
             inner: &self.inner,
@@ -238,9 +217,10 @@ impl<R: ReadAt> Reader<R> {
         })
     }
 
-    /// Reads blob `index` fully into memory with positional reads, verifying its checksum.
-    pub fn read_blob_at(&self, index: usize) -> Result<Vec<u8>> {
-        read_all(self.open_blob_at(index)?)
+    /// Reads blob `index` fully into memory with positional reads, verifying its checksum only if
+    /// `verify` is true.
+    pub fn read_blob_at(&self, index: usize, verify: bool) -> Result<Vec<u8>> {
+        read_all(self.open_blob_at(index, verify)?)
     }
 }
 

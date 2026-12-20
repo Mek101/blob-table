@@ -56,18 +56,18 @@ fn roundtrip() {
         assert_eq!(rec.length as usize, b.len());
         assert_eq!(rec.checksum, crc32c::crc32c(b));
         expected_offset += b.len() as u64;
-        assert_eq!(&r.read_blob(i).unwrap(), b);
+        assert_eq!(&r.read_blob(i, true).unwrap(), b);
     }
     // Random access, out of order, and the unchecked path.
     let mut buf = Vec::new();
-    r.open_blob_unchecked(3)
+    r.open_blob(3, false)
         .unwrap()
         .read_to_end(&mut buf)
         .unwrap();
     assert_eq!(buf, b"last");
-    assert_eq!(r.read_blob(0).unwrap(), b"hello");
+    assert_eq!(r.read_blob(0, true).unwrap(), b"hello");
     assert!(matches!(
-        r.open_blob(4),
+        r.open_blob(4, true),
         Err(Error::NoSuchRecord { index: 4, count: 4 })
     ));
 }
@@ -79,17 +79,18 @@ fn read_exact_detects_corruption() {
     file[last] ^= 0xFF;
     let mut r = Reader::open(Cursor::new(file)).unwrap();
     let mut buf = [0u8; 6];
-    let err = r.open_blob(0).unwrap().read_exact(&mut buf).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    // Unchecked read returns the corrupted bytes.
-    r.open_blob_unchecked(0)
+    let err = r
+        .open_blob(0, true)
         .unwrap()
         .read_exact(&mut buf)
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    // Unchecked read returns the corrupted bytes.
+    r.open_blob(0, false).unwrap().read_exact(&mut buf).unwrap();
     assert_eq!(&buf[..5], b"abcde");
     assert_ne!(buf[5], b'f');
     assert!(matches!(
-        r.read_blob(0),
+        r.read_blob(0, true),
         Err(Error::PayloadChecksumMismatch { index: 0, .. })
     ));
 }
@@ -212,7 +213,7 @@ fn embedded_at_nonzero_offset() {
     let mut cur = w.finish().unwrap();
     cur.seek(SeekFrom::Start(6)).unwrap();
     let mut r = Reader::open(cur).unwrap();
-    assert_eq!(r.read_blob(1).unwrap(), b"two");
+    assert_eq!(r.read_blob(1, true).unwrap(), b"two");
     assert_eq!(
         r.records()[0].offset,
         (HEADER_LEN + 2 * INDEX_RECORD_LEN) as u64

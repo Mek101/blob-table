@@ -173,7 +173,7 @@ fn verify(cmd: VerifyCmd) -> CliResult {
     let mut failures = 0usize;
     for &i in &selected {
         let status = reader
-            .open_blob(i)
+            .open_blob(i, true)
             .map_err(io::Error::from)
             .and_then(|mut blob| io::copy(&mut blob, &mut io::sink()));
         match status {
@@ -322,7 +322,7 @@ fn extract_one(
     }
     let file = at(path, opts.open(path))?;
     let result = (|| -> io::Result<()> {
-        let mut blob = reader.open_blob_with(index, verify)?;
+        let mut blob = reader.open_blob(index, verify)?;
         let mut out = BufWriter::with_capacity(IO_BUF_LEN, file);
         io::copy(&mut blob, &mut out)?;
         out.flush()

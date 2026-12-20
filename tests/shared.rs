@@ -27,8 +27,8 @@ fn interleaved_streams() {
     let reader = Reader::open(Cursor::new(build(&blobs))).unwrap();
     let shared = &reader;
 
-    let mut a = shared.open_blob_at(3).unwrap();
-    let mut b = shared.open_blob_at(5).unwrap();
+    let mut a = shared.open_blob_at(3, true).unwrap();
+    let mut b = shared.open_blob_at(5, true).unwrap();
     let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
     let mut chunk = [0u8; 777];
     loop {
@@ -52,24 +52,24 @@ fn shared_checksum_handling() {
     let reader = Reader::open(Cursor::new(file)).unwrap();
     let shared = &reader;
     assert!(matches!(
-        shared.read_blob_at(0),
+        shared.read_blob_at(0, true),
         Err(Error::PayloadChecksumMismatch { index: 0, .. })
     ));
     let mut buf = [0u8; 6];
     let err = shared
-        .open_blob_at(0)
+        .open_blob_at(0, true)
         .unwrap()
         .read_exact(&mut buf)
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     let mut raw = Vec::new();
     shared
-        .open_blob_at_unchecked(0)
+        .open_blob_at(0, false)
         .unwrap()
         .read_to_end(&mut raw)
         .unwrap();
     assert_eq!(&raw[..5], b"abcde");
-    assert_eq!(shared.read_blob_at(1).unwrap(), b"ok");
+    assert_eq!(shared.read_blob_at(1, true).unwrap(), b"ok");
 }
 
 #[test]
@@ -87,7 +87,9 @@ fn threads_over_real_file() {
                     let expected = &blobs[(i + round) % blobs.len()];
                     s.spawn(move || {
                         assert_eq!(
-                            &shared.read_blob_at((i + round) % shared.len()).unwrap(),
+                            &shared
+                                .read_blob_at((i + round) % shared.len(), true)
+                                .unwrap(),
                             expected
                         );
                     });
@@ -95,7 +97,7 @@ fn threads_over_real_file() {
             }
         });
         // The cursor-based API still works afterwards (it seeks before reading).
-        assert_eq!(reader.read_blob(2).unwrap(), blobs[2]);
+        assert_eq!(reader.read_blob(2, true).unwrap(), blobs[2]);
     });
     fs::remove_file(&path).unwrap();
     result.unwrap();
@@ -112,8 +114,8 @@ fn shared_respects_base_offset() {
     cur.seek(SeekFrom::Start(6)).unwrap();
     let reader = Reader::open(cur).unwrap();
     let shared = &reader;
-    assert_eq!(shared.read_blob_at(0).unwrap(), b"one");
-    assert_eq!(shared.read_blob_at(1).unwrap(), b"two");
+    assert_eq!(shared.read_blob_at(0, true).unwrap(), b"one");
+    assert_eq!(shared.read_blob_at(1, true).unwrap(), b"two");
 }
 
 #[test]
@@ -121,7 +123,7 @@ fn shared_out_of_range() {
     let reader = Reader::open(Cursor::new(build(&[]))).unwrap();
     assert!(reader.is_empty());
     assert!(matches!(
-        reader.open_blob_at(0),
+        reader.open_blob_at(0, true),
         Err(Error::NoSuchRecord { index: 0, count: 0 })
     ));
 }
