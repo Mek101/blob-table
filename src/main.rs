@@ -1,6 +1,7 @@
 //! `blob-table` command-line tool: inspect, create and extract `.bt` files.
 
 use std::error::Error as StdError;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::process::ExitCode;
 
 use argh::FromArgs;
 use blob_table::{HEADER_LEN, INDEX_RECORD_LEN, Reader, Writer};
+use tempfile::NamedTempFile;
 
 type CliResult<T = ()> = Result<T, Box<dyn StdError>>;
 
@@ -113,35 +115,33 @@ fn main() -> ExitCode {
 }
 
 /// Prefixes an error with a path for context.
-fn at<T, E: StdError>(path: &Path, r: Result<T, E>) -> CliResult<T> {
+fn add_path<T, E: StdError>(path: &Path, r: Result<T, E>) -> CliResult<T> {
     r.map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-/// Exclusively creates a fresh temporary file next to `target`, never touching an
-/// existing file: names that are already taken are skipped.
-fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
-    const ATTEMPTS: u32 = 100;
-    let base = target.file_name().unwrap_or_default();
-    let pid = std::process::id();
-    for n in 0..ATTEMPTS {
-        let mut name = base.to_os_string();
-        name.push(format!(".tmp-{pid}-{n}"));
-        let path = target.with_file_name(name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not find a free temporary file name",
-    ))
+/// Creates a temporary file in the same directory as `target`, so it can later be
+/// renamed over `target` with [`NamedTempFile::persist`]. The file is created
+/// exclusively under a random name, and deleted if dropped without being persisted.
+fn temp_beside(target: &Path) -> CliResult<NamedTempFile> {
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut prefix = OsString::from(".");
+    prefix.push(target.file_name().unwrap_or_default());
+    prefix.push(".");
+    add_path(
+        target,
+        tempfile::Builder::new()
+            .prefix(&prefix)
+            .suffix(".tmp")
+            .tempfile_in(dir),
+    )
 }
 
 fn open_reader(path: &Path) -> CliResult<Reader<File>> {
-    let file = at(path, File::open(path))?;
-    at(path, Reader::open(file))
+    let file = add_path(path, File::open(path))?;
+    add_path(path, Reader::open(file))
 }
 
 /// Resolves the blob indices given on the command line (empty = all), checking bounds.
@@ -221,7 +221,7 @@ fn pack(cmd: PackCmd) -> CliResult {
 
     // Validate every input before touching the output.
     for path in &cmd.files {
-        let meta = at(path, fs::metadata(path))?;
+        let meta = add_path(path, fs::metadata(path))?;
         if !meta.is_file() {
             return Err(format!("{}: not a regular file", path.display()).into());
         }
@@ -240,7 +240,7 @@ fn pack(cmd: PackCmd) -> CliResult {
 
     // Without -f, claim the output name up front so an existing file is never touched.
     if !cmd.force {
-        at(
+        add_path(
             &cmd.output,
             OpenOptions::new()
                 .write(true)
@@ -251,32 +251,23 @@ fn pack(cmd: PackCmd) -> CliResult {
     let created_placeholder = !cmd.force;
 
     // Write to a temporary file next to the output and rename it into place on
-    // success, so an existing archive is only replaced by a complete one.
-    let (tmp, out) = match create_temp(&cmd.output) {
-        Ok(t) => t,
-        Err(e) => {
-            if created_placeholder {
-                let _ = fs::remove_file(&cmd.output);
-            }
-            return at(&cmd.output, Err(e));
-        }
-    };
-
+    // success, so an existing archive is only replaced by a complete one. On any
+    // error the temporary file is deleted when dropped.
     let result = (|| -> CliResult<u64> {
-        let mut writer = at(
-            &tmp,
-            Writer::new(BufWriter::with_capacity(IO_BUF_LEN, out), count),
+        let tmp = temp_beside(&cmd.output)?;
+        let mut writer = add_path(
+            &cmd.output,
+            Writer::new(BufWriter::with_capacity(IO_BUF_LEN, tmp), count),
         )?;
         let mut total = 0;
         for path in &cmd.files {
-            let input = at(path, File::open(path))?;
-            total += at(path, writer.add_blob_from(input))?;
+            let input = add_path(path, File::open(path))?;
+            total += add_path(path, writer.add_blob_from(input))?;
         }
-        let file = at(&tmp, writer.finish())?;
-        let file = at(&tmp, file.into_inner().map_err(|e| e.into_error()))?;
-        at(&tmp, file.sync_all())?;
-        drop(file);
-        at(&cmd.output, fs::rename(&tmp, &cmd.output))?;
+        let tmp = add_path(&cmd.output, writer.finish())?;
+        let tmp = add_path(&cmd.output, tmp.into_inner().map_err(|e| e.into_error()))?;
+        add_path(&cmd.output, tmp.as_file().sync_all())?;
+        add_path(&cmd.output, tmp.persist(&cmd.output).map_err(|e| e.error))?;
         Ok(total)
     })();
 
@@ -289,7 +280,6 @@ fn pack(cmd: PackCmd) -> CliResult {
             Ok(())
         }
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
             if created_placeholder {
                 let _ = fs::remove_file(&cmd.output);
             }
@@ -300,10 +290,10 @@ fn pack(cmd: PackCmd) -> CliResult {
 
 fn unpack(cmd: UnpackCmd) -> CliResult {
     let mut reader = open_reader(&cmd.file)?;
-    let source = at(&cmd.file, cmd.file.canonicalize())?;
+    let source = add_path(&cmd.file, cmd.file.canonicalize())?;
     let count = reader.len();
     let selected = select_blobs(&cmd.blobs, count)?;
-    at(&cmd.output, fs::create_dir_all(&cmd.output))?;
+    add_path(&cmd.output, fs::create_dir_all(&cmd.output))?;
 
     let width = count.saturating_sub(1).to_string().len().max(4);
     let mut failures = 0usize;
@@ -338,55 +328,39 @@ fn extract_one(
     verify: bool,
     force: bool,
 ) -> CliResult {
-    // With -f, write to a temporary file and rename it over the destination only
-    // once the blob has been fully read and verified, so a failure never touches
-    // an existing file. Without -f, claim the destination name exclusively; on
-    // failure only that newly created file is removed.
-    let (written, file) = if force {
-        at(path, create_temp(path))?
+    let blob_err = |e: io::Error| -> Box<dyn StdError> { format!("blob {index}: {e}").into() };
+    if force {
+        // Write to a temporary file and rename it over the destination only once the
+        // blob has been fully read and verified, so a failure never touches an
+        // existing file. On error the temporary file is deleted when dropped.
+        let tmp = temp_beside(path)?;
+        let tmp = copy_blob(reader, index, verify, tmp).map_err(blob_err)?;
+        add_path(path, tmp.persist(path).map_err(|e| e.error))?;
     } else {
-        let file = at(
+        // Claim the destination name exclusively; on failure only that newly
+        // created file is removed.
+        let file = add_path(
             path,
             OpenOptions::new().write(true).create_new(true).open(path),
         )?;
-        (path.to_path_buf(), file)
-    };
-    let result = (|| -> io::Result<()> {
-        let mut blob = reader.open_blob(index, verify)?;
-        let mut out = BufWriter::with_capacity(IO_BUF_LEN, file);
-        io::copy(&mut blob, &mut out)?;
-        out.flush()?;
-        drop(out);
-        if force {
-            fs::rename(&written, path)?;
+        if let Err(e) = copy_blob(reader, index, verify, file) {
+            // Don't leave a partial or unverified file behind.
+            let _ = fs::remove_file(path);
+            return Err(blob_err(e));
         }
-        Ok(())
-    })();
-    if let Err(e) = result {
-        // Don't leave a partial or unverified file behind.
-        let _ = fs::remove_file(&written);
-        return Err(format!("blob {index}: {e}").into());
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn create_temp_skips_existing_names() {
-        let dir = std::env::temp_dir().join(format!("blob-table-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("out.bt");
-        let taken = dir.join(format!("out.bt.tmp-{}-0", std::process::id()));
-        fs::write(&taken, b"unrelated").unwrap();
-
-        let (tmp, file) = create_temp(&target).unwrap();
-        drop(file);
-        assert_ne!(tmp, taken);
-        assert_eq!(fs::read(&taken).unwrap(), b"unrelated");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
+/// Copies blob `index` into `out`, returning `out` once everything is written.
+fn copy_blob<W: Write>(
+    reader: &mut Reader<File>,
+    index: usize,
+    verify: bool,
+    out: W,
+) -> io::Result<W> {
+    let mut blob = reader.open_blob(index, verify)?;
+    let mut out = BufWriter::with_capacity(IO_BUF_LEN, out);
+    io::copy(&mut blob, &mut out)?;
+    out.into_inner().map_err(|e| e.into_error())
 }
