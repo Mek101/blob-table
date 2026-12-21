@@ -1,5 +1,5 @@
 [package]
-name = "blob-tape"
+name = "blob-table"
 version = "0.1.0"
 edition = "2024"
 
@@ -9,11 +9,11 @@ crc32c = "0.6.9"
 
 [features]
 default = ["cli"]
-# Builds the `blob-tape` command-line tool. Library users can opt out with
+# Builds the `blob-table` command-line tool. Library users can opt out with
 # `default-features = false`.
 cli = ["dep:argh"]
 
 [[bin]]
-name = "blob-tape"
+name = "blob-table"
 path = "src/main.rs"
 required-features = ["cli"]

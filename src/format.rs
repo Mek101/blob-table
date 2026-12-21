@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 
 /// Magic number at the start of every `.bt` file.
-pub const MAGIC: [u8; 4] = *b"BiTa";
+pub const MAGIC: [u8; 4] = *b"BlTa";
 /// Format version written by this library (and the only one it reads).
 pub const VERSION: u16 = 1;
 /// Size of the header in bytes.
@@ -99,6 +99,11 @@ mod tests {
             checksum: 0xDEADBEEF,
         };
         assert_eq!(Header::decode(&h.encode()).unwrap(), h);
+    }
+
+    #[test]
+    fn crc32c_test_vector() {
+        assert_eq!(crc32c::crc32c(b"123456789"), 0xE3069283);
     }
 
     #[test]

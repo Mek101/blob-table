@@ -34,7 +34,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "blob-tape"
+name = "blob-table"
 version = "0.1.0"
 dependencies = [
  "argh",

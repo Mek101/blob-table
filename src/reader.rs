@@ -47,6 +47,10 @@ impl<R: Read + Seek> Reader<R> {
     /// Opens a `.bt` file starting at the source's current position.
     pub fn open_with(mut src: R, opts: ReaderOptions) -> Result<Self> {
         let base = src.stream_position()?;
+        // Size of the `.bt` data as seen from `base`: everything up to the end of the source.
+        let end = src.seek(SeekFrom::End(0))?;
+        src.seek(SeekFrom::Start(base))?;
+        let avail = end.saturating_sub(base);
 
         // Speculative read: header plus as much of the index as fits.
         let mut buf = vec![0u8; opts.prefetch_size.max(HEADER_LEN)];
@@ -85,20 +89,16 @@ impl<R: Read + Seek> Reader<R> {
 
         let header = Header::decode(buf[..HEADER_LEN].try_into().unwrap())?;
         let needed = index_end(header.record_count);
+        // Checked before allocating: guards against corrupt huge record counts.
+        if needed > avail {
+            return Err(Error::Truncated);
+        }
 
         if (filled as u64) < needed {
             if filled < buf.len() {
-                // The source hit EOF before the index ended.
+                // The source hit EOF before the index ended (it shrank while opening).
                 return Err(Error::Truncated);
             }
-            // Index larger than the prefetch: make sure the source can actually hold it
-            // before allocating (guards against corrupt huge record counts).
-            let here = src.stream_position()?;
-            let end = src.seek(SeekFrom::End(0))?;
-            if end.saturating_sub(base) < needed {
-                return Err(Error::Truncated);
-            }
-            src.seek(SeekFrom::Start(here))?;
             let needed = usize::try_from(needed).map_err(|_| Error::Truncated)?;
             buf.resize(needed, 0);
             src.read_exact(&mut buf[filled..])?;
@@ -124,11 +124,13 @@ impl<R: Read + Seek> Reader<R> {
             .enumerate()
             .map(|(index, chunk)| {
                 let rec = RecordInfo::decode(chunk);
+                // Payloads must lie entirely between the end of the index and the end
+                // of the file; order, overlaps and gaps are allowed.
                 let valid = rec.offset >= needed as u64
-                    && rec.offset.checked_add(u64::from(rec.length)).is_some()
-                    && base
-                        .checked_add(rec.offset + u64::from(rec.length))
-                        .is_some();
+                    && rec
+                        .offset
+                        .checked_add(u64::from(rec.length))
+                        .is_some_and(|end| end <= avail);
                 if valid {
                     Ok(rec)
                 } else {

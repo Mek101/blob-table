@@ -1,19 +1,19 @@
 #![doc = include_str!("../README.md")]
 //!
-//! Reader and writer for the Blob Tape (`.bt`) file format.
+//! Reader and writer for the Blob Table (`.bt`) file format.
 //!
 //! A `.bt` file is a 16-byte header, an index of 16-byte records, then the raw
 //! payloads. All integers are little-endian; checksums are CRC32C. See
 //! `docs/format.txt` for the layout.
 //!
 //! Opening a file reads the header and (for indexes that fit the prefetch size,
-//! 64 KiB by default) the whole index in a single I/O call.
+//! 8 KiB by default) the whole index in a single I/O call.
 //!
 //! ```
 //! use std::io::{Cursor, Read};
-//! use blob_tape::{Reader, Writer};
+//! use blob_table::{Reader, Writer};
 //!
-//! # fn main() -> Result<(), blob_tape::Error> {
+//! # fn main() -> Result<(), blob_table::Error> {
 //! let mut w = Writer::new(Cursor::new(Vec::new()), 2)?;
 //! w.add_blob(b"hello")?;
 //! w.add_blob_from(&b"world"[..])?;
@@ -44,8 +44,8 @@
 //!
 //! ```
 //! # use std::io::Cursor;
-//! # use blob_tape::{Reader, Writer};
-//! # fn main() -> Result<(), blob_tape::Error> {
+//! # use blob_table::{Reader, Writer};
+//! # fn main() -> Result<(), blob_table::Error> {
 //! # let mut w = Writer::new(Cursor::new(Vec::new()), 3)?;
 //! # for b in [&b"a"[..], b"b", b"c"] { w.add_blob(b)?; }
 //! # let file = Cursor::new(w.finish()?.into_inner());

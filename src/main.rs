@@ -1,4 +1,4 @@
-//! `blob-tape` command-line tool: inspect, create and extract `.bt` files.
+//! `blob-table` command-line tool: inspect, create and extract `.bt` files.
 
 use std::error::Error as StdError;
 use std::fs::{self, File, OpenOptions};
@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use argh::FromArgs;
-use blob_tape::{HEADER_LEN, INDEX_RECORD_LEN, Reader, Writer};
+use blob_table::{HEADER_LEN, INDEX_RECORD_LEN, Reader, Writer};
 
 type CliResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 const IO_BUF_LEN: usize = 256 * 1024;
 
 #[derive(FromArgs)]
-/// Read and write Blob Tape (.bt) files.
+/// Read and write Blob Table (.bt) files.
 struct Cli {
     #[argh(subcommand)]
     command: Command,

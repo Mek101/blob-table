@@ -1,6 +1,6 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use blob_tape::{Error, HEADER_LEN, INDEX_RECORD_LEN, Reader, ReaderOptions, Writer};
+use blob_table::{Error, HEADER_LEN, INDEX_RECORD_LEN, MAGIC, Reader, ReaderOptions, Writer};
 
 fn sample_blobs() -> Vec<Vec<u8>> {
     vec![
@@ -171,7 +171,11 @@ fn huge_record_count_is_rejected_without_allocating() {
     file[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     let opts = ReaderOptions { prefetch_size: 16 };
     assert!(matches!(
-        Reader::open_with(Cursor::new(file), opts),
+        Reader::open_with(Cursor::new(file.clone()), opts),
+        Err(Error::Truncated)
+    ));
+    assert!(matches!(
+        Reader::open(Cursor::new(file)),
         Err(Error::Truncated)
     ));
 }
@@ -218,4 +222,88 @@ fn embedded_at_nonzero_offset() {
         r.records()[0].offset,
         (HEADER_LEN + 2 * INDEX_RECORD_LEN) as u64
     );
+}
+
+/// Builds a raw `.bt` file from explicit `(offset, payload)` records and a body.
+/// Offsets are absolute; `body` starts right after the index.
+fn raw_file(records: &[(u64, &[u8])], body: &[u8]) -> Vec<u8> {
+    let mut file = Vec::new();
+    file.extend_from_slice(&MAGIC);
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&0u16.to_le_bytes());
+    file.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    file.extend_from_slice(&[0; 4]);
+    for (offset, payload) in records {
+        file.extend_from_slice(&offset.to_le_bytes());
+        file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        file.extend_from_slice(&crc32c::crc32c(payload).to_le_bytes());
+    }
+    reseal(&mut file, records.len());
+    file.extend_from_slice(body);
+    file
+}
+
+/// Recomputes the header/index checksum after the index was patched.
+fn reseal(file: &mut [u8], count: usize) {
+    let index_end = HEADER_LEN + count * INDEX_RECORD_LEN;
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&file[..12]), &file[HEADER_LEN..index_end]);
+    file[12..16].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn magic_is_blta() {
+    let file = build(&[b"x".to_vec()]);
+    assert_eq!(&file[..4], b"BlTa");
+    let mut old = file.clone();
+    old[..4].copy_from_slice(b"BiTa");
+    assert!(matches!(
+        Reader::open(Cursor::new(old)),
+        Err(Error::BadMagic)
+    ));
+}
+
+#[test]
+fn records_outside_body_are_rejected() {
+    let file = build(&[b"abc".to_vec(), b"de".to_vec()]);
+    let index_end = (HEADER_LEN + 2 * INDEX_RECORD_LEN) as u64;
+    let rec1 = HEADER_LEN + INDEX_RECORD_LEN;
+    let cases: [(u64, u32); 4] = [
+        (index_end + 3, 3),         // ends one byte past EOF
+        (file.len() as u64 + 1, 0), // empty payload starting past EOF
+        (index_end - 1, 1),         // starts inside the index
+        (u64::MAX, 1),              // offset + length overflows
+    ];
+    for (offset, length) in cases {
+        let mut bad = file.clone();
+        bad[rec1..rec1 + 8].copy_from_slice(&offset.to_le_bytes());
+        bad[rec1 + 8..rec1 + 12].copy_from_slice(&length.to_le_bytes());
+        reseal(&mut bad, 2);
+        assert!(
+            matches!(
+                Reader::open(Cursor::new(bad)),
+                Err(Error::InvalidRecord { index: 1 })
+            ),
+            "record ({offset}, {length}) accepted"
+        );
+    }
+}
+
+#[test]
+fn permitted_layouts() {
+    // Index of 4 records ends at 80. Body: gap, "hello world", trailing junk.
+    let base = (HEADER_LEN + 4 * INDEX_RECORD_LEN) as u64;
+    let body = b"..hello world~~";
+    let len = base + body.len() as u64;
+    let records: [(u64, &[u8]); 4] = [
+        (base + 8, b"world"),   // out of order
+        (base + 2, b"hello w"), // overlaps the previous one
+        (len, b""),             // empty payload at exactly EOF
+        (base + 2, b"hello"),   // shares bytes with record 1
+    ];
+    let file = raw_file(&records, body);
+    assert_eq!(file.len() as u64, len);
+    let mut r = Reader::open(Cursor::new(file)).unwrap();
+    for (i, (_, payload)) in records.iter().enumerate() {
+        assert_eq!(&r.read_blob(i).unwrap(), payload);
+    }
 }

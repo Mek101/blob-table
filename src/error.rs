@@ -6,7 +6,7 @@ use std::io;
 pub enum Error {
     /// Underlying I/O failure.
     Io(io::Error),
-    /// The file does not start with the `BiTa` magic number.
+    /// The file does not start with the `BlTa` magic number.
     BadMagic,
     /// The file uses a format version this library does not understand.
     UnsupportedVersion(u16),
@@ -38,8 +38,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "I/O error: {e}"),
-            Error::BadMagic => f.write_str("not a blob tape file (bad magic number)"),
-            Error::UnsupportedVersion(v) => write!(f, "unsupported blob tape version {v}"),
+            Error::BadMagic => f.write_str("not a blob table file (bad magic number)"),
+            Error::UnsupportedVersion(v) => write!(f, "unsupported blob table version {v}"),
             Error::BadReserved => f.write_str("reserved header field is not zero"),
             Error::HeaderChecksumMismatch { expected, actual } => write!(
                 f,

@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
-use blob_tape::{Error, Reader, Writer};
+use blob_table::{Error, Reader, Writer};
 
 fn blobs() -> Vec<Vec<u8>> {
     (0..8u32)
@@ -75,7 +75,7 @@ fn shared_checksum_handling() {
 #[test]
 fn threads_over_real_file() {
     let blobs = blobs();
-    let path = std::env::temp_dir().join(format!("blob-tape-test-{}.bt", std::process::id()));
+    let path = std::env::temp_dir().join(format!("blob-table-test-{}.bt", std::process::id()));
     fs::write(&path, build(&blobs)).unwrap();
 
     let result = std::panic::catch_unwind(|| {
