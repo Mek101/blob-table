@@ -1,5 +1,6 @@
 //! Positional reads, used for concurrent access to blobs.
 
+#[cfg(any(unix, windows))]
 use std::fs::File;
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -16,9 +17,14 @@ pub trait ReadAt {
 }
 
 /// Uses `pread` on Unix and `ReadFile` with an explicit offset on Windows.
+/// Only available on those platforms; elsewhere (e.g. `wasm32-wasip1`) use
+/// [`Reader`](crate::Reader)'s cursor-based methods or an in-memory source.
 ///
-/// On Windows this also moves the handle's cursor; that does not affect this
-/// library, whose cursor-based methods always seek before reading.
+/// On Windows each read also moves the handle's cursor, which is shared by every
+/// clone of the handle (`File::try_clone`). This library's cursor-based methods
+/// always seek before reading, but other code reading sequentially through a
+/// clone must seek to its own position first.
+#[cfg(any(unix, windows))]
 impl ReadAt for File {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         #[cfg(unix)]

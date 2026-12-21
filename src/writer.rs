@@ -13,7 +13,11 @@ const COPY_BUF_LEN: usize = 64 * 1024;
 /// is reserved first, payloads are streamed straight to the sink, and
 /// [`Writer::finish`] seeks back to fill in the header and index.
 ///
-/// If any method returns an error, the writer must be discarded: later calls fail.
+/// If writing to the sink fails (or the source given to [`Writer::add_blob_from`]
+/// fails), the writer is poisoned: every later call fails and it must be discarded.
+/// Calls rejected before writing anything (one blob too many, giving
+/// [`Error::RecordCountMismatch`], or an oversized [`Writer::add_blob`] payload,
+/// giving [`Error::PayloadTooLarge`]) leave it usable.
 #[derive(Debug)]
 pub struct Writer<W: Write + Seek> {
     inner: W,
@@ -47,6 +51,9 @@ impl<W: Write + Seek> Writer<W> {
     }
 
     /// Appends a blob from memory.
+    ///
+    /// Fails with [`Error::RecordCountMismatch`] if all announced blobs have
+    /// already been added; nothing is written and the writer stays usable.
     pub fn add_blob(&mut self, data: &[u8]) -> Result<()> {
         self.check_can_add()?;
         let length = u32::try_from(data.len()).map_err(|_| Error::PayloadTooLarge)?;
@@ -59,6 +66,10 @@ impl<W: Write + Seek> Writer<W> {
     }
 
     /// Appends a blob streamed from `src`, returning its length.
+    ///
+    /// Fails with [`Error::RecordCountMismatch`] if all announced blobs have
+    /// already been added; nothing is written and the writer stays usable.
+    /// Any other error poisons the writer.
     pub fn add_blob_from<Rd: Read>(&mut self, mut src: Rd) -> Result<u64> {
         self.check_can_add()?;
         let mut buf = vec![0u8; COPY_BUF_LEN];

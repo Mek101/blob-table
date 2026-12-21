@@ -117,6 +117,28 @@ fn at<T, E: StdError>(path: &Path, r: Result<T, E>) -> CliResult<T> {
     r.map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
+/// Exclusively creates a fresh temporary file next to `target`, never touching an
+/// existing file: names that are already taken are skipped.
+fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
+    const ATTEMPTS: u32 = 100;
+    let base = target.file_name().unwrap_or_default();
+    let pid = std::process::id();
+    for n in 0..ATTEMPTS {
+        let mut name = base.to_os_string();
+        name.push(format!(".tmp-{pid}-{n}"));
+        let path = target.with_file_name(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not find a free temporary file name",
+    ))
+}
+
 fn open_reader(path: &Path) -> CliResult<Reader<File>> {
     let file = at(path, File::open(path))?;
     at(path, Reader::open(file))
@@ -230,16 +252,13 @@ fn pack(cmd: PackCmd) -> CliResult {
 
     // Write to a temporary file next to the output and rename it into place on
     // success, so an existing archive is only replaced by a complete one.
-    let mut tmp_name = cmd.output.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
-    let tmp = cmd.output.with_file_name(tmp_name);
-    let out = match File::create(&tmp) {
-        Ok(f) => f,
+    let (tmp, out) = match create_temp(&cmd.output) {
+        Ok(t) => t,
         Err(e) => {
             if created_placeholder {
                 let _ = fs::remove_file(&cmd.output);
             }
-            return at(&tmp, Err(e));
+            return at(&cmd.output, Err(e));
         }
     };
 
@@ -281,6 +300,7 @@ fn pack(cmd: PackCmd) -> CliResult {
 
 fn unpack(cmd: UnpackCmd) -> CliResult {
     let mut reader = open_reader(&cmd.file)?;
+    let source = at(&cmd.file, cmd.file.canonicalize())?;
     let count = reader.len();
     let selected = select_blobs(&cmd.blobs, count)?;
     at(&cmd.output, fs::create_dir_all(&cmd.output))?;
@@ -289,7 +309,12 @@ fn unpack(cmd: UnpackCmd) -> CliResult {
     let mut failures = 0usize;
     for &i in &selected {
         let path = cmd.output.join(format!("blob-{i:0width$}.bin"));
-        if let Err(e) = extract_one(&mut reader, i, &path, !cmd.no_verify, cmd.force) {
+        let result = if path.canonicalize().is_ok_and(|p| p == source) {
+            Err(format!("{}: destination is the source archive", path.display()).into())
+        } else {
+            extract_one(&mut reader, i, &path, !cmd.no_verify, cmd.force)
+        };
+        if let Err(e) = result {
             eprintln!("error: {e}");
             failures += 1;
         }
@@ -313,24 +338,55 @@ fn extract_one(
     verify: bool,
     force: bool,
 ) -> CliResult {
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    if force {
-        opts.create(true).truncate(true);
+    // With -f, write to a temporary file and rename it over the destination only
+    // once the blob has been fully read and verified, so a failure never touches
+    // an existing file. Without -f, claim the destination name exclusively; on
+    // failure only that newly created file is removed.
+    let (written, file) = if force {
+        at(path, create_temp(path))?
     } else {
-        opts.create_new(true);
-    }
-    let file = at(path, opts.open(path))?;
+        let file = at(
+            path,
+            OpenOptions::new().write(true).create_new(true).open(path),
+        )?;
+        (path.to_path_buf(), file)
+    };
     let result = (|| -> io::Result<()> {
         let mut blob = reader.open_blob(index, verify)?;
         let mut out = BufWriter::with_capacity(IO_BUF_LEN, file);
         io::copy(&mut blob, &mut out)?;
-        out.flush()
+        out.flush()?;
+        drop(out);
+        if force {
+            fs::rename(&written, path)?;
+        }
+        Ok(())
     })();
     if let Err(e) = result {
         // Don't leave a partial or unverified file behind.
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(&written);
         return Err(format!("blob {index}: {e}").into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_temp_skips_existing_names() {
+        let dir = std::env::temp_dir().join(format!("blob-table-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out.bt");
+        let taken = dir.join(format!("out.bt.tmp-{}-0", std::process::id()));
+        fs::write(&taken, b"unrelated").unwrap();
+
+        let (tmp, file) = create_temp(&target).unwrap();
+        drop(file);
+        assert_ne!(tmp, taken);
+        assert_eq!(fs::read(&taken).unwrap(), b"unrelated");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

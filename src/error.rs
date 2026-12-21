@@ -30,6 +30,9 @@ pub enum Error {
     RecordCountMismatch { expected: u32, written: u32 },
     /// A payload exceeds the maximum length of `u32::MAX` bytes.
     PayloadTooLarge,
+    /// The header plus index (`len` bytes) exceeds the reader's configured
+    /// [`max_index_len`](crate::ReaderOptions::max_index_len).
+    IndexTooLarge { len: u64, max: usize },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -62,6 +65,10 @@ impl fmt::Display for Error {
                 write!(f, "expected {expected} records, {written} were written")
             }
             Error::PayloadTooLarge => f.write_str("payload larger than u32::MAX bytes"),
+            Error::IndexTooLarge { len, max } => write!(
+                f,
+                "header and index are {len} bytes, more than the {max}-byte limit"
+            ),
         }
     }
 }

@@ -9,6 +9,9 @@ use crate::read_at::ReadAt;
 /// Default number of bytes read speculatively when opening a file.
 pub const DEFAULT_PREFETCH_SIZE: usize = 8 * 1024;
 
+/// Default cap on the size of the header plus index, in bytes (about 4M records).
+pub const DEFAULT_MAX_INDEX_LEN: usize = 64 * 1024 * 1024;
+
 /// Options controlling how a [`Reader`] opens a file.
 #[derive(Debug, Clone, Copy)]
 pub struct ReaderOptions {
@@ -16,12 +19,18 @@ pub struct ReaderOptions {
     /// index fit in this many bytes (`16 + 16 * record_count`), opening performs a
     /// single read; otherwise one additional read fetches the rest of the index.
     pub prefetch_size: usize,
+    /// Largest header plus index (`16 + 16 * record_count` bytes) that opening will
+    /// load into memory. Larger files fail with [`Error::IndexTooLarge`] before any
+    /// allocation, so a corrupt or hostile (e.g. sparse) file cannot exhaust memory.
+    /// Set to `usize::MAX` to disable.
+    pub max_index_len: usize,
 }
 
 impl Default for ReaderOptions {
     fn default() -> Self {
         ReaderOptions {
             prefetch_size: DEFAULT_PREFETCH_SIZE,
+            max_index_len: DEFAULT_MAX_INDEX_LEN,
         }
     }
 }
@@ -93,13 +102,22 @@ impl<R: Read + Seek> Reader<R> {
         if needed > avail {
             return Err(Error::Truncated);
         }
+        if needed > opts.max_index_len as u64 {
+            return Err(Error::IndexTooLarge {
+                len: needed,
+                max: opts.max_index_len,
+            });
+        }
 
         if (filled as u64) < needed {
             if filled < buf.len() {
                 // The source hit EOF before the index ended (it shrank while opening).
                 return Err(Error::Truncated);
             }
-            let needed = usize::try_from(needed).map_err(|_| Error::Truncated)?;
+            // Fits in usize: bounded by `max_index_len` above.
+            let needed = needed as usize;
+            buf.try_reserve_exact(needed - buf.len())
+                .map_err(alloc_err)?;
             buf.resize(needed, 0);
             src.read_exact(&mut buf[filled..])?;
             filled = needed;
@@ -117,27 +135,23 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
 
-        let records = index_bytes
-            .as_chunks::<INDEX_RECORD_LEN>()
-            .0
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let rec = RecordInfo::decode(chunk);
-                // Payloads must lie entirely between the end of the index and the end
-                // of the file; order, overlaps and gaps are allowed.
-                let valid = rec.offset >= needed as u64
-                    && rec
-                        .offset
-                        .checked_add(u64::from(rec.length))
-                        .is_some_and(|end| end <= avail);
-                if valid {
-                    Ok(rec)
-                } else {
-                    Err(Error::InvalidRecord { index })
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let chunks = index_bytes.as_chunks::<INDEX_RECORD_LEN>().0;
+        let mut records = Vec::new();
+        records.try_reserve_exact(chunks.len()).map_err(alloc_err)?;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let rec = RecordInfo::decode(chunk);
+            // Payloads must lie entirely between the end of the index and the end
+            // of the file; order, overlaps and gaps are allowed.
+            let valid = rec.offset >= needed as u64
+                && rec
+                    .offset
+                    .checked_add(u64::from(rec.length))
+                    .is_some_and(|end| end <= avail);
+            if !valid {
+                return Err(Error::InvalidRecord { index });
+            }
+            records.push(rec);
+        }
 
         Ok(Reader {
             inner: src,
@@ -206,7 +220,8 @@ impl<R> Reader<R> {
 ///
 /// These methods take `&self`: any number of [`BlobReaderAt`] streams may be open at
 /// once, and since `&Reader<R>` is `Send` when `R: Sync`, they can be used from many
-/// threads. They never touch the source's cursor.
+/// threads. They do not depend on the source's cursor; note that on Windows, reads
+/// through a [`std::fs::File`] do move it (see [`ReadAt`]'s `File` implementation).
 impl<R: ReadAt> Reader<R> {
     /// Opens a positional stream over blob `index`, verifying its checksum only if
     /// `verify` is true (checked as in [`Reader::open_blob`]).
@@ -224,6 +239,11 @@ impl<R: ReadAt> Reader<R> {
     pub fn read_blob_at(&self, index: usize, verify: bool) -> Result<Vec<u8>> {
         read_all(self.open_blob_at(index, verify)?)
     }
+}
+
+/// Maps a failed fallible allocation to an out-of-memory I/O error.
+fn alloc_err(_: std::collections::TryReserveError) -> Error {
+    Error::Io(io::Error::from(io::ErrorKind::OutOfMemory))
 }
 
 /// Byte offset (relative to the file start) where the index ends.

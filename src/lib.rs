@@ -37,7 +37,7 @@
 //!
 //! [`Reader`] works with any `Read + Seek` source, so blob streams opened through it
 //! share one cursor and only one can be open at a time. If the source also
-//! implements [`ReadAt`] (positional reads: [`std::fs::File`], `Cursor<Vec<u8>>`,
+//! implements [`ReadAt`] (positional reads: [`std::fs::File`] on Unix and Windows, `Cursor<Vec<u8>>`,
 //! byte slices, and `&`/`Box`/`Arc` of those), the `_at` methods
 //! ([`Reader::open_blob_at`], [`Reader::read_blob_at`], …) take `&self` and can open
 //! any number of streams at once, from many threads:
@@ -69,5 +69,7 @@ mod writer;
 pub use error::{Error, Result};
 pub use format::{HEADER_LEN, INDEX_RECORD_LEN, MAGIC, RecordInfo, VERSION};
 pub use read_at::ReadAt;
-pub use reader::{BlobReader, BlobReaderAt, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions};
+pub use reader::{
+    BlobReader, BlobReaderAt, DEFAULT_MAX_INDEX_LEN, DEFAULT_PREFETCH_SIZE, Reader, ReaderOptions,
+};
 pub use writer::Writer;

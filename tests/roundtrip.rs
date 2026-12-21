@@ -159,7 +159,14 @@ fn single_read_when_index_fits() {
         inner: Cursor::new(file),
         reads: 0,
     };
-    let r = Reader::open_with(&mut src, ReaderOptions { prefetch_size: 20 }).unwrap();
+    let r = Reader::open_with(
+        &mut src,
+        ReaderOptions {
+            prefetch_size: 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(r.len(), 4);
     drop(r);
     assert_eq!(src.reads, 2);
@@ -169,7 +176,10 @@ fn single_read_when_index_fits() {
 fn huge_record_count_is_rejected_without_allocating() {
     let mut file = build(&[]);
     file[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-    let opts = ReaderOptions { prefetch_size: 16 };
+    let opts = ReaderOptions {
+        prefetch_size: 16,
+        ..Default::default()
+    };
     assert!(matches!(
         Reader::open_with(Cursor::new(file.clone()), opts),
         Err(Error::Truncated)
@@ -204,6 +214,75 @@ fn writer_count_mismatch() {
     assert!(matches!(
         w.add_blob(b"b"),
         Err(Error::RecordCountMismatch { .. })
+    ));
+    assert!(matches!(
+        w.add_blob_from(&b"c"[..]),
+        Err(Error::RecordCountMismatch { .. })
+    ));
+    // Rejected calls wrote nothing, so the writer is still usable.
+    let file = w.finish().unwrap().into_inner();
+    let mut r = Reader::open(Cursor::new(file)).unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r.read_blob(0, true).unwrap(), b"a");
+}
+
+#[test]
+fn index_over_limit_is_rejected() {
+    let file = build(&sample_blobs());
+    let index_len = HEADER_LEN + 4 * INDEX_RECORD_LEN;
+    let opts = |max_index_len| ReaderOptions {
+        max_index_len,
+        ..Default::default()
+    };
+    assert!(matches!(
+        Reader::open_with(Cursor::new(file.clone()), opts(index_len - 1)),
+        Err(Error::IndexTooLarge { len, max }) if len == index_len as u64 && max == index_len - 1
+    ));
+    let r = Reader::open_with(Cursor::new(file), opts(index_len)).unwrap();
+    assert_eq!(r.len(), 4);
+}
+
+/// A source that looks huge (like a sparse file) but holds only `data`, then zeros.
+struct Sparse {
+    data: Vec<u8>,
+    len: u64,
+    pos: u64,
+}
+
+impl Read for Sparse {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min((self.len - self.pos) as usize);
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            *b = self.data.get(self.pos as usize + i).copied().unwrap_or(0);
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Sparse {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.pos = match pos {
+            SeekFrom::Start(p) => p,
+            SeekFrom::End(d) => self.len.checked_add_signed(d).unwrap(),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d).unwrap(),
+        };
+        Ok(self.pos)
+    }
+}
+
+#[test]
+fn huge_index_in_sparse_file_is_rejected_by_default() {
+    let mut data = build(&[]);
+    data[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    let src = Sparse {
+        data,
+        len: 1 << 40,
+        pos: 0,
+    };
+    assert!(matches!(
+        Reader::open(src),
+        Err(Error::IndexTooLarge { .. })
     ));
 }
 
@@ -304,6 +383,6 @@ fn permitted_layouts() {
     assert_eq!(file.len() as u64, len);
     let mut r = Reader::open(Cursor::new(file)).unwrap();
     for (i, (_, payload)) in records.iter().enumerate() {
-        assert_eq!(&r.read_blob(i).unwrap(), payload);
+        assert_eq!(&r.read_blob(i, true).unwrap(), payload);
     }
 }
