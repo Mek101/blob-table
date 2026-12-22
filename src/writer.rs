@@ -13,11 +13,19 @@ const COPY_BUF_LEN: usize = 64 * 1024;
 /// is reserved first, payloads are streamed straight to the sink, and
 /// [`Writer::finish`] seeks back to fill in the header and index.
 ///
+/// Payloads are always appended to the sink, but the index slot each one is
+/// recorded in can be chosen freely with [`Writer::add_blob_at`] and
+/// [`Writer::add_blob_from_at`], so blobs may be added in any order.
+/// [`Writer::add_blob`] and [`Writer::add_blob_from`] fill the lowest empty slot.
+/// Every slot must be filled exactly once before [`Writer::finish`].
+///
 /// If writing to the sink fails (or the source given to [`Writer::add_blob_from`]
-/// fails), the writer is poisoned: every later call fails and it must be discarded.
-/// Calls rejected before writing anything (one blob too many, giving
-/// [`Error::RecordCountMismatch`], or an oversized [`Writer::add_blob`] payload,
-/// giving [`Error::PayloadTooLarge`]) leave it usable.
+/// or [`Writer::add_blob_from_at`] fails), the writer is poisoned: every later
+/// call fails and it must be discarded.
+/// Calls rejected before writing anything leave it usable: one blob too many
+/// ([`Error::RecordCountMismatch`]), a slot out of range ([`Error::NoSuchRecord`]),
+/// a slot already filled ([`Error::SlotAlreadyFilled`]), or an oversized in-memory
+/// payload ([`Error::PayloadTooLarge`]).
 #[derive(Debug)]
 pub struct Writer<W: Write + Seek> {
     inner: W,
@@ -25,7 +33,11 @@ pub struct Writer<W: Write + Seek> {
     /// Current write position, relative to `base`.
     pos: u64,
     record_count: u32,
-    records: Vec<RecordInfo>,
+    slots: Box<[Option<RecordInfo>]>,
+    /// Number of `Some` entries in `slots`.
+    filled: u32,
+    /// Every slot below this index is filled.
+    next_free: usize,
     poisoned: bool,
 }
 
@@ -35,43 +47,95 @@ impl<W: Write + Seek> Writer<W> {
         let base = dst.stream_position()?;
         let reserved = HEADER_LEN as u64 + u64::from(record_count) * INDEX_RECORD_LEN as u64;
         io::copy(&mut io::repeat(0).take(reserved), &mut dst)?;
+
         Ok(Writer {
             inner: dst,
             base,
             pos: reserved,
             record_count,
-            records: Vec::with_capacity(record_count as usize),
+            slots: vec![None; record_count as usize].into_boxed_slice(),
+            filled: 0,
+            next_free: 0,
             poisoned: false,
         })
     }
 
     /// Number of blobs added so far.
     pub fn written(&self) -> u32 {
-        self.records.len() as u32
+        self.filled
     }
 
-    /// Appends a blob from memory.
+    /// Appends a blob from memory into the lowest empty index slot.
     ///
     /// Fails with [`Error::RecordCountMismatch`] if all announced blobs have
     /// already been added; nothing is written and the writer stays usable.
     pub fn add_blob(&mut self, data: &[u8]) -> Result<()> {
         self.check_can_add()?;
+        let (length, crc) = self.write_bytes(data)?;
+        let slot = self.lowest_free();
+        self.place(slot, length, crc);
+        Ok(())
+    }
+
+    /// Appends a blob streamed from `src` into the lowest empty index slot,
+    /// returning its length.
+    ///
+    /// Fails with [`Error::RecordCountMismatch`] if all announced blobs have
+    /// already been added; nothing is written and the writer stays usable.
+    /// Any other error poisons the writer.
+    pub fn add_blob_from<Rd: Read>(&mut self, src: Rd) -> Result<u64> {
+        self.check_can_add()?;
+
+        let (length, crc) = self.write_stream(src)?;
+        let slot = self.lowest_free();
+        self.place(slot, length, crc);
+
+        Ok(u64::from(length))
+    }
+
+    /// Appends a blob from memory and records it in index slot `slot`.
+    ///
+    /// Fails with [`Error::NoSuchRecord`] if `slot` is out of range or
+    /// [`Error::SlotAlreadyFilled`] if it already holds a blob; in both cases
+    /// nothing is written and the writer stays usable.
+    pub fn add_blob_at(&mut self, slot: usize, data: &[u8]) -> Result<()> {
+        self.check_slot(slot)?;
+
+        let (length, crc) = self.write_bytes(data)?;
+        self.place(slot, length, crc);
+
+        Ok(())
+    }
+
+    /// Appends a blob streamed from `src` and records it in index slot `slot`,
+    /// returning its length.
+    ///
+    /// Fails with [`Error::NoSuchRecord`] if `slot` is out of range or
+    /// [`Error::SlotAlreadyFilled`] if it already holds a blob; in both cases
+    /// `src` is not read, nothing is written and the writer stays usable.
+    /// Any other error poisons the writer.
+    pub fn add_blob_from_at<Rd: Read>(&mut self, slot: usize, src: Rd) -> Result<u64> {
+        self.check_slot(slot)?;
+
+        let (length, crc) = self.write_stream(src)?;
+        self.place(slot, length, crc);
+
+        Ok(u64::from(length))
+    }
+
+    /// Writes `data` to the sink, returning its length and CRC32C.
+    fn write_bytes(&mut self, data: &[u8]) -> Result<(u32, u32)> {
         let length = u32::try_from(data.len()).map_err(|_| Error::PayloadTooLarge)?;
         if let Err(e) = self.inner.write_all(data) {
             self.poisoned = true;
             return Err(e.into());
         }
-        self.push_record(length, crc32c::crc32c(data));
-        Ok(())
+
+        Ok((length, crc32c::crc32c(data)))
     }
 
-    /// Appends a blob streamed from `src`, returning its length.
-    ///
-    /// Fails with [`Error::RecordCountMismatch`] if all announced blobs have
-    /// already been added; nothing is written and the writer stays usable.
-    /// Any other error poisons the writer.
-    pub fn add_blob_from<Rd: Read>(&mut self, mut src: Rd) -> Result<u64> {
-        self.check_can_add()?;
+    /// Copies `src` to the sink, returning its length and CRC32C.
+    fn write_stream<Rd: Read>(&mut self, mut src: Rd) -> Result<(u32, u32)> {
         let mut buf = vec![0u8; COPY_BUF_LEN];
         let mut length: u64 = 0;
         let mut crc = 0u32;
@@ -91,12 +155,13 @@ impl<W: Write + Seek> Writer<W> {
             }
             crc = crc32c::crc32c_append(crc, &buf[..n]);
         };
+
         if let Err(e) = result {
             self.poisoned = true;
             return Err(e);
         }
-        self.push_record(length as u32, crc);
-        Ok(length)
+
+        Ok((length as u32, crc))
     }
 
     /// Writes the header and index and returns the sink, positioned after the last payload.
@@ -110,11 +175,13 @@ impl<W: Write + Seek> Writer<W> {
             });
         }
 
-        let mut buf = Vec::with_capacity(HEADER_LEN + self.records.len() * INDEX_RECORD_LEN);
+        let mut buf = Vec::with_capacity(HEADER_LEN + self.slots.len() * INDEX_RECORD_LEN);
         buf.resize(HEADER_LEN, 0);
-        for rec in &self.records {
+        // `filled == record_count`, so every slot is `Some`.
+        for rec in self.slots.iter().flatten() {
             buf.extend_from_slice(&rec.encode());
         }
+
         let mut header = Header {
             version: VERSION,
             record_count: self.record_count,
@@ -152,12 +219,37 @@ impl<W: Write + Seek> Writer<W> {
         Ok(())
     }
 
-    fn push_record(&mut self, length: u32, checksum: u32) {
-        self.records.push(RecordInfo {
+    fn check_slot(&self, slot: usize) -> Result<()> {
+        self.check_not_poisoned()?;
+        match self.slots.get(slot) {
+            None => Err(Error::NoSuchRecord {
+                index: slot,
+                count: self.slots.len(),
+            }),
+            Some(Some(_)) => Err(Error::SlotAlreadyFilled { index: slot }),
+            Some(None) => Ok(()),
+        }
+    }
+
+    /// Lowest empty slot. Only call when `filled < record_count`.
+    fn lowest_free(&mut self) -> usize {
+        while self.slots[self.next_free].is_some() {
+            self.next_free += 1;
+        }
+
+        self.next_free
+    }
+
+    /// Records the payload just written at `pos` in `slot`.
+    fn place(&mut self, slot: usize, length: u32, checksum: u32) {
+        debug_assert!(self.slots[slot].is_none());
+
+        self.slots[slot] = Some(RecordInfo {
             offset: self.pos,
             length,
             checksum,
         });
         self.pos += u64::from(length);
+        self.filled += 1;
     }
 }

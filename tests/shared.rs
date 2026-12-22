@@ -1,4 +1,3 @@
-use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use blob_table::{Error, Reader, Writer};
@@ -72,8 +71,12 @@ fn shared_checksum_handling() {
     assert_eq!(shared.read_blob_at(1, true).unwrap(), b"ok");
 }
 
+// `ReadAt for File` only exists on Unix and Windows.
+#[cfg(any(unix, windows))]
 #[test]
 fn threads_over_real_file() {
+    use std::fs::{self, File};
+
     let blobs = blobs();
     let path = std::env::temp_dir().join(format!("blob-table-test-{}.bt", std::process::id()));
     fs::write(&path, build(&blobs)).unwrap();

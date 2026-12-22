@@ -61,8 +61,17 @@ impl<R: Read + Seek> Reader<R> {
         src.seek(SeekFrom::Start(base))?;
         let avail = end.saturating_sub(base);
 
-        // Speculative read: header plus as much of the index as fits.
-        let mut buf = vec![0u8; opts.prefetch_size.max(HEADER_LEN)];
+        // Speculative read: header plus as much of the index as fits. Never larger
+        // than the source or the index limit, so `prefetch_size` cannot force a
+        // big allocation either.
+        let prefetch = opts
+            .prefetch_size
+            .min(opts.max_index_len)
+            .min(usize::try_from(avail).unwrap_or(usize::MAX))
+            .max(HEADER_LEN);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(prefetch).map_err(alloc_err)?;
+        buf.resize(prefetch, 0);
         let mut filled = 0usize;
         let mut needed: Option<u64> = None;
         loop {
@@ -266,7 +275,10 @@ fn locate(
 }
 
 fn read_all<B: Read + BlobStream>(mut blob: B) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(blob.state().length as usize);
+    // Fallible: a valid 4 GiB payload exceeds the address space of 32-bit targets.
+    let mut out = Vec::new();
+    out.try_reserve_exact(blob.state().length as usize)
+        .map_err(alloc_err)?;
     blob.read_to_end(&mut out).map_err(unwrap_io)?;
     Ok(out)
 }

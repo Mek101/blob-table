@@ -251,7 +251,7 @@ struct Sparse {
 
 impl Read for Sparse {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = buf.len().min((self.len - self.pos) as usize);
+        let n = (buf.len() as u64).min(self.len - self.pos) as usize;
         for (i, b) in buf[..n].iter_mut().enumerate() {
             *b = self.data.get(self.pos as usize + i).copied().unwrap_or(0);
         }
@@ -269,6 +269,24 @@ impl Seek for Sparse {
         };
         Ok(self.pos)
     }
+}
+
+#[test]
+fn huge_prefetch_size_is_clamped() {
+    let blobs = sample_blobs();
+    let opts = ReaderOptions {
+        prefetch_size: usize::MAX,
+        ..Default::default()
+    };
+    let mut r = Reader::open_with(Cursor::new(build(&blobs)), opts).unwrap();
+    assert_eq!(r.read_blob(3, true).unwrap(), blobs[3]);
+
+    let opts = ReaderOptions {
+        prefetch_size: usize::MAX,
+        max_index_len: usize::MAX,
+    };
+    let r = Reader::open_with(Cursor::new(build(&[])), opts).unwrap();
+    assert!(r.is_empty());
 }
 
 #[test]
@@ -385,4 +403,99 @@ fn permitted_layouts() {
     for (i, (_, payload)) in records.iter().enumerate() {
         assert_eq!(&r.read_blob(i, true).unwrap(), payload);
     }
+}
+
+fn open(file: Vec<u8>) -> Reader<Cursor<Vec<u8>>> {
+    Reader::open(Cursor::new(file)).unwrap()
+}
+
+#[test]
+fn out_of_order_slots() {
+    let blobs = sample_blobs();
+    let mut w = Writer::new(Cursor::new(Vec::new()), 4).unwrap();
+    w.add_blob_at(2, &blobs[2]).unwrap();
+    assert_eq!(
+        w.add_blob_from_at(0, &blobs[0][..]).unwrap(),
+        blobs[0].len() as u64
+    );
+    w.add_blob_at(3, &blobs[3]).unwrap();
+    w.add_blob_at(1, &blobs[1]).unwrap();
+    assert_eq!(w.written(), 4);
+    let mut r = open(w.finish().unwrap().into_inner());
+
+    let base = (HEADER_LEN + 4 * INDEX_RECORD_LEN) as u64;
+    let recs = r.records().to_vec();
+    assert_eq!(recs[2].offset, base);
+    assert_eq!(recs[0].offset, base + blobs[2].len() as u64);
+    assert_eq!(recs[3].offset, recs[0].offset + blobs[0].len() as u64);
+    assert_eq!(recs[1].offset, recs[3].offset + blobs[3].len() as u64);
+    for (i, b) in blobs.iter().enumerate() {
+        assert_eq!(&r.read_blob(i, true).unwrap(), b);
+    }
+}
+
+#[test]
+fn mixed_sequential_and_slot() {
+    let mut w = Writer::new(Cursor::new(Vec::new()), 4).unwrap();
+    w.add_blob_at(1, b"one").unwrap();
+    w.add_blob(b"zero").unwrap();
+    w.add_blob_from(&b"two"[..]).unwrap();
+    w.add_blob_from_at(3, &b"three"[..]).unwrap();
+    let mut r = open(w.finish().unwrap().into_inner());
+    for (i, b) in [&b"zero"[..], b"one", b"two", b"three"].iter().enumerate() {
+        assert_eq!(&r.read_blob(i, true).unwrap()[..], *b);
+    }
+}
+
+/// A source that must never be read.
+struct Untouchable;
+
+impl Read for Untouchable {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("source was read");
+    }
+}
+
+#[test]
+fn slot_errors_leave_writer_usable() {
+    let mut w = Writer::new(Cursor::new(Vec::new()), 2).unwrap();
+    w.add_blob_at(1, b"b").unwrap();
+    assert!(matches!(
+        w.add_blob_at(2, b"x"),
+        Err(Error::NoSuchRecord { index: 2, count: 2 })
+    ));
+    assert!(matches!(
+        w.add_blob_from_at(5, Untouchable),
+        Err(Error::NoSuchRecord { index: 5, count: 2 })
+    ));
+    assert!(matches!(
+        w.add_blob_at(1, b"x"),
+        Err(Error::SlotAlreadyFilled { index: 1 })
+    ));
+    assert!(matches!(
+        w.add_blob_from_at(1, Untouchable),
+        Err(Error::SlotAlreadyFilled { index: 1 })
+    ));
+    w.add_blob(b"a").unwrap();
+    assert!(matches!(
+        w.add_blob_from(Untouchable),
+        Err(Error::RecordCountMismatch { .. })
+    ));
+    let mut r = open(w.finish().unwrap().into_inner());
+    assert_eq!(r.read_blob(0, true).unwrap(), b"a");
+    assert_eq!(r.read_blob(1, true).unwrap(), b"b");
+}
+
+#[test]
+fn finish_with_empty_slot_fails() {
+    let mut w = Writer::new(Cursor::new(Vec::new()), 3).unwrap();
+    w.add_blob_at(0, b"a").unwrap();
+    w.add_blob_at(2, b"c").unwrap();
+    assert!(matches!(
+        w.finish(),
+        Err(Error::RecordCountMismatch {
+            expected: 3,
+            written: 2
+        })
+    ));
 }
