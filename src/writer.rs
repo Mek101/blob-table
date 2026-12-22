@@ -65,6 +65,11 @@ impl<W: Write + Seek> Writer<W> {
         self.filled
     }
 
+    /// The next free slot. All slots below this index have been filled.
+    pub fn next_free(&self) -> usize {
+        self.next_free
+    }
+
     /// Check if the writer has a blob at the index slot.
     pub fn has_blob_at(&self, slot: usize) -> bool {
         self.slots
