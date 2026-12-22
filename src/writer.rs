@@ -65,6 +65,14 @@ impl<W: Write + Seek> Writer<W> {
         self.filled
     }
 
+    /// Check if the writer has a blob at the index slot.
+    pub fn has_blob_at(&self, slot: usize) -> bool {
+        self.slots
+            .get(slot)
+            .map(|record_info| record_info.is_some())
+            .unwrap_or(false)
+    }
+
     /// Appends a blob from memory into the lowest empty index slot.
     ///
     /// Fails with [`Error::RecordCountMismatch`] if all announced blobs have
